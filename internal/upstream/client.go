@@ -951,6 +951,12 @@ type Client struct {
 	imageMu     sync.Mutex
 	imageModels map[string][]ModelInfo
 
+	// paidVariantMu/paidVariants 付费变体旁路留存（ModelRateLimitCap.paidId，见
+	// clientpick.go）：客户端菜单把它们并进 freeId 那一行；面板单列、/v1/models 也单列（#310），并标
+	// paid_variant_of。
+	paidVariantMu sync.Mutex
+	paidVariants  map[string][]ModelInfo
+
 	// imageChargeMu/imageCharges 出图实扣分档观测（见 images.go 的 ImageChargeAgg）：
 	// 键 = 域:模型@尺寸/画质，值 = 该档的样本数/累计/最近一次。内存态，重启清零。
 	imageChargeMu sync.Mutex
@@ -958,13 +964,27 @@ type Client struct {
 
 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
 	// Transport.ResponseHeaderTimeout 约束，流中空闲由 IdleTimeout 约束。
-	// 与 HTTP 共享同一个 *http.Transport 实例，连接池不重复。
+	// 与 HTTP 共享同一个基座 *http.Transport；按凭据派生的池见 connPools。
 	ChatHTTP *http.Client
+
+	// connPools 按账号凭据隔离的出站连接池（见 connpool.go）。
+	// nil 或关闭时回落 HTTP/ChatHTTP 自带的基座 Transport。
+	connPools *credPools
 
 	// HeaderTimeout 聊天 SSE 首字节前（响应头）超时；<=0 表示未设置（回落 HTTP.Timeout）。
 	HeaderTimeout time.Duration
+	// ModelHeaderTimeout 按模型覆盖 HeaderTimeout（键为裸模型名，可带 realm: 前缀）。
+	// 只在启动时注入；Transport 的 ResponseHeaderTimeout 置 0，由请求级定时器统一裁决，
+	// 否则「慢模型配 600s」会先被全局 300s 掐掉，配置等于没生效。
+	ModelHeaderTimeout map[string]time.Duration
 	// IdleTimeout 聊天 SSE 流中空闲超时；<=0 表示禁用空闲监控。
 	IdleTimeout time.Duration
+
+	// BeforeDispatch 出站节拍钩子：真正发出请求前按账号 uid 调用一次（main 注入
+	// pool.DispatchWait）。nil = 不节流；实现必须尊重 ctx 且不得 panic。
+	// 返回实际等待时长，调用方忽略（仅供诊断）。挂在 do() 上，因此一次覆盖全部
+	// 账号感知出站点。
+	BeforeDispatch func(ctx context.Context, uid string) time.Duration
 
 	// TLSFingerprint 出站 ClientHello 指纹档位："node"（默认，复刻官方
 	// Node/OpenSSL 形态）或 "go"（crypto/tls 原生，排障/回滚用）。
@@ -1033,10 +1053,10 @@ type Client struct {
 	UserAgent string
 
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + X-IDE-Version）。
-	// 空 = 内置默认（对齐官方 5.5.4 分发包）。
+	// 空 = 内置默认（对齐官方 CN 5.12.3 / GL 5.11.7 分发包）。
 	ClientVersion string
 
-	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（CN 包内置 CLI 2.176.0 / GL 2.165.0）。
+	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（CN 分发包内置 CLI 2.181.0，GL 为 2.176.0）。
 	CliVersion string
 
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
@@ -1056,6 +1076,15 @@ type Client struct {
 
 	ChatBaseCN    string
 	BillingBaseCN string
+	// BillingFallbackCN CN billing 域的备用主机序列，顺序即重试顺序；空 = 不做换域
+	// （测试与自建 base 的默认形态，单请求行为逐字不变）。
+	//
+	// 为什么需要：网关按 JWT 的 iss 分流，个别账号在**主域**回 401、换到同族另一个域
+	// 直接 200（上游 docs/workbuddy.md §五；本仓现场见 IsGatewayUnauthorized 注释里
+	// 「同 token /v3/config 200、/v2/* 全 401」与 #215「billing 恒 401、chat 仍可用」）。
+	// 只在 401 时用，且仅 realm=cn（global 的主机按账号 domain 决定，无实测证据，不猜）。
+	// 代价：真·死号在 billing 维护调用上多打 1-2 次（只在排程/维护路径，不在 chat 热路径）。
+	BillingFallbackCN []string
 	// WebBaseCN 官网（workbuddy.cn）域：部分「任务领奖」类接口只在此域提供
 	// （Web 成长中心用；CLI 域 copilot.tencent.com 的同名路径返回 400）。
 	WebBaseCN string
@@ -1100,7 +1129,8 @@ func New() *Client {
 	tr.DialTLSContext = newTLSDialer(d, nil, TLSFingerprintNode)
 	c := &Client{
 		HTTP:           &http.Client{Timeout: 120 * time.Second, Transport: tr},
-		ChatHTTP:       &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
+		ChatHTTP:       &http.Client{Timeout: 0, Transport: tr},
+		connPools:      newCredPools(tr), // 无总时长；首字节由 ResponseHeaderTimeout 管
 		TLSFingerprint: TLSFingerprintNode,
 		dialer:         d,
 		// ChatBaseCN 取官方桌面端的 endpoint（product.json），不是备选入口
@@ -1122,7 +1152,11 @@ func New() *Client {
 		// 按「以最新客户端为准」改为与客户端一致；需要退回旧口径时用
 		// config `cn.billing_base` 显式覆盖（见 cmd/server/config.go）。
 		BillingBaseCN: "https://www.workbuddy.cn",
-		WebBaseCN:     "https://www.workbuddy.cn",
+		// CN billing 的换域候选默认**空**：那是把用户 token 发到另一台官方主机，
+		// 不替运维决定。需要时用 config `cn.billing_fallback` 显式开，顺序即重试顺序。
+		// 只在 realm=cn 且主域「401 + session 失效」时才会走到（见 report.go billingBases）。
+		BillingFallbackCN: nil,
+		WebBaseCN:         "https://www.workbuddy.cn",
 		// GlobalEnabled 缺省 true（与 config global.enabled 缺省 true 一致；纯 CN 部署行为不变：
 		// CN 账号恒判 cn，global base 只在 realm=global 的账号上被使用）。
 		GlobalEnabled: true,
@@ -1161,6 +1195,41 @@ func (c *Client) chatHTTP() *http.Client {
 		return c.ChatHTTP
 	}
 	return c.HTTP
+}
+
+// SetModelHeaderTimeouts 注入按模型的首字节超时表（键可带 realm: 前缀，启动时归一化）。
+// 只保留正值；空表 = 全部回落 HeaderTimeout。
+func (c *Client) SetModelHeaderTimeouts(m map[string]time.Duration) {
+	out := make(map[string]time.Duration, len(m))
+	for k, v := range m {
+		if v > 0 {
+			out[normalizeModelKey(k)] = v
+		}
+	}
+	c.ModelHeaderTimeout = out
+}
+
+// normalizeModelKey 把 "cn:glm-5.3-flash" / "GLM-5.3-Flash" 归一成 "glm-5.3-flash"。
+func normalizeModelKey(model string) string {
+	s := strings.ToLower(strings.TrimSpace(model))
+	for _, prefix := range []string{"cn:", "global:"} {
+		if strings.HasPrefix(s, prefix) {
+			return strings.TrimPrefix(s, prefix)
+		}
+	}
+	return s
+}
+
+// HeaderTimeoutFor 该模型的首字节上限：按模型覆盖优先，否则全局 HeaderTimeout。
+// 恒返回正值——请求路径用 AfterFunc，0 会立刻触发，必须给兜底。
+func (c *Client) HeaderTimeoutFor(model string) time.Duration {
+	if d, ok := c.ModelHeaderTimeout[normalizeModelKey(model)]; ok && d > 0 {
+		return d
+	}
+	if c.HeaderTimeout > 0 {
+		return c.HeaderTimeout
+	}
+	return 300 * time.Second
 }
 
 // defaultGlobalBase 缺省 global base（config 未覆盖、且 auth 文件未写 domain 时的兜底）。
@@ -1248,18 +1317,19 @@ func (c *Client) chatBase(a *auth.Auth) string {
 	return c.ChatBaseCN
 }
 
-// brandScopeGlobal 报告身份类规则是否对所有消息角色生效（默认 true）。
-// 只有显式配置 features.sanitize_brand_scope=identity 时返回 false。
+// brandScopeGlobal 报告身份类规则是否对所有消息角色生效（默认 false = 只改身份消息）。
+// 只有显式配置 features.sanitize_brand_scope=all 时返回 true：那条规则原本是为 system
+// 里的身份句写的，套到 user / assistant / tool 上会静默改写用户原文（issue #318）。
 func (c *Client) brandScopeGlobal() bool {
 	s, _ := c.SanitizeBrandScope.Load().(string)
-	return s != "identity"
+	return s == "all"
 }
 
 // prepareBody 组装出站请求体（脱敏开关由 Client.SanitizeFingerprints 控制）。
 // realm 为账号 Realm()（cn/global），供 efforts 缓存分桶（跨域 effort 集合不互相污染）。
 // 返回改写后的请求体、客户端原始请求档位与本次实际生效档位
 // （requested 与 effective 的区别见 prepareBodyOpt 注释；issue #43）。
-func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID string) ([]byte, string, string) {
+func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID, traceID string) ([]byte, string, string) {
 	body = prepareKimiTools(body, realm)
 	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
 	maxOut := c.modelMaxOutSnapshot(realm)
@@ -1276,7 +1346,7 @@ func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID 
 	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。与 body 归一化共用
 	// prepareBodyOpt 的同一次 map 解析，不再二次 Unmarshal/Marshal。
-	return prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID)
+	return prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID)
 }
 
 // effortsSnapshot 返回 effort 能力缓存副本；nil 表示未知（透传不降级）。
@@ -1772,7 +1842,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		ctx = context.Background()
 	}
 	prepStart := time.Now()
-	prepared, requested, effort := c.prepareBody(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID)
+	prepared, requested, effort := c.prepareBody(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(a.UID, meta))
 	if timing != nil {
 		// Zero means unmeasured; coarse clocks can report zero for completed work.
 		timing.Prep += max(time.Since(prepStart), time.Nanosecond)
@@ -1811,7 +1881,30 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		reqCtx, cancel := context.WithCancel(ctx)
 		req = req.WithContext(reqCtx)
 		doStart := time.Now()
+		// 按模型的首字节上限：Transport 的 ResponseHeaderTimeout 已置 0（见 main.go），
+		// 由这里的请求级定时器裁决，才能做到「慢模型 600s、快模型 240s」而不是一刀切。
+		hdrTimeout := c.HeaderTimeoutFor(meta.Model)
+		var hdrFired atomic.Bool
+		hdrTimer := time.AfterFunc(hdrTimeout, func() {
+			hdrFired.Store(true)
+			cancel()
+		})
 		resp, err := c.do(req, a, true)
+		// 先停表再判：Do 返回与 Stop 之间定时器可能刚好触发，此时 body 已被 cancel，
+		// 即使拿到了「成功」响应也不能交给下游（会得到一条立即断掉的流）。
+		if !hdrTimer.Stop() && hdrFired.Load() {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			cancel()
+			if timing != nil {
+				timing.Do += max(time.Since(doStart), time.Nanosecond)
+			}
+			herr := fmt.Errorf("header timeout after %s (model=%s)", hdrTimeout, meta.Model)
+			log.Printf("ERR: [upstream] chat_stream acct=%s: %v", logfmt.Label(a.UID, a.Nickname), herr)
+			roundTripCloseIdle(c.chatHTTP().Transport)
+			return nil, 0, nil, herr
+		}
 		if timing != nil {
 			timing.Do += max(time.Since(doStart), time.Nanosecond)
 		}
@@ -1914,7 +2007,11 @@ type ModelInfo struct {
 	MaxAllowedSize    int64 // maxAllowedSize 最大允许上下文（与 maxInputTokens 口径并列，上游各自下发）
 	// GenerationKind 媒体生成类型（"image"/"video"），仅由旁路留存设置（见 images.go）：
 	// 这批模型被 nonChatModel 剔出对话列表，靠它单列到 /v1/models 与面板。
-	GenerationKind     string
+	GenerationKind string
+	// PaidVariantOf 付费变体指向的免费模型 id（ModelRateLimitCap.paidId → freeId，仅由
+	// 旁路留存设置，见 clientpick.go）：这批条目不在客户端菜单里（不进 auto/preset 候选链），
+	// 只在面板单列并打「付费变体」标记——免费额度撞顶后按积分继续跑靠它点名。
+	PaidVariantOf      string
 	CanDisableThinking bool   // reasoning.canDisableThinking：思考可关（off 档可用）
 	ReasoningEffort    string // reasoning.effort 推理模式（与 supportedEfforts 数组不同源）
 	ReasoningSummary   string // reasoning.summary 推理摘要模式（如 "auto"）
@@ -2245,6 +2342,7 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
 	// 出图模型旁路留存（供 /v1/models 以 image_generation 标记列出），下面照旧不进对话列表。
 	// 必须在可见性过滤**前**做：媒体模型不在 agent 菜单里，过滤后就拿不到了。
 	c.stashGenerationModels("cn", sortedInfos(byID))
+	c.stashPaidVariants("cn", pick, byID)
 	out := make([]ModelInfo, 0, len(byID))
 	if ids := pick.ordered(byID); ids != nil {
 		for _, id := range ids {
@@ -2625,6 +2723,18 @@ func (c *Client) StoreModelMaxOutForTest(realm string, maxOut map[string]int64) 
 	c.storeModelMaxOut(realm, infos)
 }
 
+// StoreModelRatesForTest 跨包测试钩子：直接写入某域的模型倍率快照（真实路径由
+// storeModelRates 在目录刷新时写入）。用于断言「用量/成本记账的倍率维度跟着实际
+// 出站模型走」这类跨包口径；仅测试引用，字符串原样保存不规范化。
+func (c *Client) StoreModelRatesForTest(realm string, rates map[string]string) {
+	c.effortsMu.Lock()
+	defer c.effortsMu.Unlock()
+	if c.modelRates == nil {
+		c.modelRates = make(map[string]map[string]string)
+	}
+	c.modelRates[realmKey(realm)] = rates
+}
+
 // modelMaxOutSnapshot 返回输出上限快照副本；nil 表示未知（不补默认，行为同旧路径）。
 func (c *Client) modelMaxOutSnapshot(realm string) map[string]int64 {
 	c.effortsMu.RLock()
@@ -2648,6 +2758,25 @@ func (c *Client) ModelRate(realm, model string) string {
 	c.effortsMu.RLock()
 	defer c.effortsMu.RUnlock()
 	return c.modelRates[realmKey(realm)][model]
+}
+
+// ModelRatesSnapshot 返回指定域模型倍率快照副本；空表示未知/尚未刷新过目录。
+// 供只读聚合端点一次取整张倍率表（ModelRate 是单模型查询，逐个取要反复拿锁）。
+func (c *Client) ModelRatesSnapshot(realm string) map[string]string {
+	if c == nil {
+		return nil
+	}
+	c.effortsMu.RLock()
+	defer c.effortsMu.RUnlock()
+	bucket := c.modelRates[realmKey(realm)]
+	if len(bucket) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(bucket))
+	for k, v := range bucket {
+		cp[k] = v
+	}
+	return cp
 }
 
 // GlobalEffortSnapshot 导出 global 域 effort 能力缓存（探测下发 ∪ 静态兜底合并后的桶），

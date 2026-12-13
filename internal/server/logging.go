@@ -9,7 +9,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,11 @@ import (
 // 自由文本（浏览器动辄 150+ 字符，恶意客户端可以塞几 KB），落盘前必须截断，
 // 否则一条请求就能把归档行撑大。截断只影响展示，不影响请求处理。
 const maxUserAgentLen = 200
+
+// maxConversationKeyLen 归档里保留的会话键字节上限。键可能是客户端自由文本
+// （prompt_cache_key），不截断会让一条请求撑大归档行；截断只影响归集粒度，
+// 不影响请求处理。按字节切必须走 logfmt.Truncate，否则中文键会被切成乱码。
+const maxConversationKeyLen = 128
 
 // chatSeq 进程级请求序号。
 var chatSeq atomic.Int64
@@ -94,6 +101,11 @@ type chatStat struct {
 	// 同一哲学：请求值与实际生效值分开记录，未降级时为空）。
 	modelEff string
 
+	// convKey/convSource 对话级积分归集的键与来源，由 chatCompletions 在轮转循环外
+	// 算一次（见 handler.go 的 chatMeta 构造处）；这里只负责带到归档事件。
+	convKey    string
+	convSource string
+
 	logged bool
 }
 
@@ -157,6 +169,16 @@ type chatStatsReader struct {
 	thinkTokens int
 	hasThink    bool
 	errorFrame  bool
+	// errorPayload 本流第一个 error 帧的原文（含上游原始 error 对象）。只为
+	// 「已产出内容后罚号」留存：流式路径没法换号（字节已发），但账号该冷却的
+	// 还得冷却，分类要 payload（流内顶层 {code,msg} 帧的码不在 message 里）。
+	errorPayload string
+	// 上游 usage.quota（#305）：该 (账号, 模型) 24h 免费窗口的已用百分比与重置时刻。
+	// 只在免费/促销档模型上下发，付费档没有该对象。
+	quotaModel   string
+	quotaPercent int
+	quotaReset   time.Time
+	hasQuota     bool
 	// issue #44 观测：本流是否出现过非空 delta.tool_calls、最后一个非空 finish_reason。
 	// 两者组合用于识别「声明了 tools 却拿到 stop + 零 tool_calls」的静默回合。
 	sawToolCalls bool
@@ -184,6 +206,14 @@ func (s *chatStatsReader) SawToolCalls() bool { return s.sawToolCalls }
 
 // FinishReason 本流最后一个非空 finish_reason；上游没给过则为空串。
 func (s *chatStatsReader) FinishReason() string { return s.finishReason }
+
+// Quota 返回末帧 usage.quota（该账号该模型的 24h 窗口已用百分比与重置时刻）。
+//
+// percent 的口径是**已用**：新开的窗口实测为 0 而不是 100。reset_at 是字符串形式的
+// unix 秒（上游两种写法都见过，数字也接）。
+func (s *chatStatsReader) Quota() (model string, percent int, resetAt time.Time, ok bool) {
+	return s.quotaModel, s.quotaPercent, s.quotaReset, s.hasQuota
+}
 
 // Credit 返回末帧 usage.credit（本次真实扣费积分）与是否缺失。
 func (s *chatStatsReader) Credit() (float64, bool) { return s.credit, s.hasCredit }
@@ -264,6 +294,11 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			Credit                json.RawMessage `json:"credit"`
 			PromptCacheHitTokens  *int            `json:"prompt_cache_hit_tokens"`
 			PromptCacheMissTokens *int            `json:"prompt_cache_miss_tokens"`
+			Quota                 *struct {
+				Model   string          `json:"model"`
+				Percent int             `json:"percent"`
+				ResetAt json.RawMessage `json:"reset_at"`
+			} `json:"quota"`
 		} `json:"usage"`
 	}
 	if json.Unmarshal([]byte(payload), &chunk) != nil {
@@ -271,6 +306,9 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	}
 	if len(chunk.Error) > 0 {
 		s.errorFrame = true
+		if s.errorPayload == "" {
+			s.errorPayload = payload
+		}
 	}
 	for _, c := range chunk.Choices {
 		// 上游每帧都带 "tool_calls":[]（空数组），所以判据是长度而不是字段存在。
@@ -340,10 +378,42 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.hasCacheMiss = true
 		s.cacheMiss = *chunk.Usage.PromptCacheMissTokens
 	}
+	// usage.quota 只在免费/促销档模型上下发（#305）；reset_at 见过字符串与数字两种。
+	if q := chunk.Usage.Quota; q != nil && q.Percent >= 0 {
+		if resetAt, ok := unixSeconds(q.ResetAt); ok {
+			s.hasQuota = true
+			s.quotaModel = q.Model
+			s.quotaPercent = q.Percent
+			s.quotaReset = resetAt
+		}
+	}
+}
+
+// unixSeconds 解析上游的秒级时间戳（字符串或数字），失败返回零值。
+func unixSeconds(raw json.RawMessage) (time.Time, bool) {
+	var n int64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		var str string
+		if json.Unmarshal(raw, &str) != nil {
+			return time.Time{}, false
+		}
+		v, err2 := strconv.ParseInt(strings.TrimSpace(str), 10, 64)
+		if err2 != nil {
+			return time.Time{}, false
+		}
+		n = v
+	}
+	if n <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(n, 0), true
 }
 
 // SawErrorFrame 报告流中是否透传过 SSE error 帧。
 func (s *chatStatsReader) SawErrorFrame() bool { return s.errorFrame }
+
+// ErrorFramePayload 本流第一个 error 帧的原文（无 error 帧时为空串）。
+func (s *chatStatsReader) ErrorFramePayload() string { return s.errorPayload }
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
 func (s *chatStatsReader) Read(p []byte) (int, error) {
@@ -561,24 +631,39 @@ func archiveContext(body []byte) json.RawMessage {
 	return b
 }
 
+// requestClientIP 提取入站请求的客户端 IP，供日志展示与入站黑名单判定共用。
+//
+// 代理头只在**直连对端是回环/私网**时才采信：常规部署的反代与网关同机（Caddy
+// 127.0.0.1）或同私网（Docker 桥接），此时 TCP 对端恒为反代、X-Forwarded-For 才是
+// 真实客户端。反过来，端口若被直连暴露，XFF 完全由对端自己填——无条件采信等于让
+// 黑名单可以被一行 header 绕过，也能让攻击者把任意 IP 塞进判定里栽赃。
+// shortcut: 公网另一端的反代（跨机 nginx/CDN 直连网关端口）会只看到反代地址，
+// 那种部署要把网关端口收回内网。
+func requestClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		// 不带端口的 RemoteAddr（httptest 常见）原样当作 IP。
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	if ip, perr := netip.ParseAddr(host); perr == nil && (ip.IsLoopback() || ip.IsPrivate()) {
+		if fwd := upstream.ExtractClientIP(r); fwd != "" {
+			return fwd
+		}
+	}
+	return host
+}
+
 // clientIPForLog 提取用于日志展示的客户端 IP。
 //
 // 与 upstream.ExtractClientIP 的差别：后者只认代理头（X-Forwarded-For 首段 →
 // X-Real-IP），因为它的用途是把客户端 IP **透传给上游**，回落到网关自身地址会
 // 污染上游风控判据；日志场景相反——直连（无反代）时 RemoteAddr 就是唯一线索，
-// 必须回落，否则面板里所有来源都显示 "-"。代理头优先保证反代后拿到真实客户端。
+// 必须回落，否则面板里所有来源都显示 "-"。
 func clientIPForLog(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if ip := upstream.ExtractClientIP(r); ip != "" {
-		return ip
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	return host
+	return requestClientIP(r)
 }
 
 // dashIfEmpty 空串统一显示 "-"（来源字段未采集时不留空白列）。
@@ -615,6 +700,8 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		e.Model = s.model
 		e.ModelEff = s.modelEff
 		e.Realm = s.realm
+		e.ConversationKey = logfmt.Truncate(s.convKey, maxConversationKeyLen)
+		e.ConversationSource = s.convSource
 		e.Outcome = s.outcome
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts

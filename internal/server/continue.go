@@ -126,6 +126,11 @@ type continueReader struct {
 
 	blindRetried bool // 断流盲重试已用（每请求一次；见 canContinue）
 
+	// pseudo 伪流式模式：断流不再同账号盲重试、不再补 length 终态，
+	// 而是把 upstream.ErrStreamCut 交给上层换号（此时客户端只收到注释帧）。
+	pseudo bool
+	cutErr error
+
 	starvedTried bool // 空截断救援已用（每请求一次；见 tryStarvedRetry）
 
 	// narrationTries 预告式收尾的救援续写已用次数（上限 narrationMaxRescues；
@@ -275,6 +280,20 @@ func bodyHasOutputLimit(body []byte) bool {
 	return has
 }
 
+// usageRequested 上游是否被要求发末帧 usage：PrepareBody 缺省补 {include_usage: true}，
+// 只有客户端显式带 false 时才没有。缺 usage 要判「流被剪断」必须先过这一关。
+func usageRequested(body []byte) bool {
+	var obj struct {
+		StreamOptions *struct {
+			IncludeUsage *bool `json:"include_usage"`
+		} `json:"stream_options"`
+	}
+	if json.Unmarshal(body, &obj) != nil || obj.StreamOptions == nil || obj.StreamOptions.IncludeUsage == nil {
+		return true
+	}
+	return *obj.StreamOptions.IncludeUsage
+}
+
 func (r *continueReader) Read(p []byte) (int, error) {
 	for len(r.out) == 0 && !r.done {
 		r.step()
@@ -283,6 +302,9 @@ func (r *continueReader) Read(p []byte) (int, error) {
 		n := copy(p, r.out)
 		r.out = r.out[n:]
 		return n, nil
+	}
+	if r.cutErr != nil {
+		return 0, r.cutErr
 	}
 	return 0, io.EOF
 }
@@ -767,6 +789,17 @@ func (r *continueReader) finishStream(sawDone bool) {
 	if r.done {
 		return
 	}
+	// 伪流式：断流不补 length 终态、不回放 tail，直接把 ErrStreamCut 交给上层换号。
+	// 已读到的内容都进了聚合体（客户端一个内容字节都没收到），这里丢掉的只是这次尝试。
+	if r.pseudo && r.cutNoFinish(sawDone) {
+		if r.clientGone() {
+			r.done = true
+			return
+		}
+		r.cutErr = upstream.ErrStreamCut
+		r.done = true
+		return
+	}
 	// 段在没有任何 finish 的情况下以 EOF/读错误结束：疑似上游断流（正常收尾都带
 	// finish_reason）。客户端此前会看到「被标 completed 的中途截断」——这里把
 	// 本层早就知道的事实落到客户端可见的协议字段里（本文件开头那条契约：上层看到
@@ -796,7 +829,11 @@ func (r *continueReader) finishStream(sawDone bool) {
 	}
 	r.tail = nil
 	if r.usage != nil {
-		raw, _ := json.Marshal(map[string]any{"id": r.id, "object": "chat.completion.chunk", "choices": []any{}, "usage": r.usage})
+		// 空 choices 的纯 usage 帧：带上一个空 delta 的 choice（严格客户端见 [] 判整轮失败）。
+		// 不带 finish_reason——空值也像个终态，会污染按该字段计收尾的客户端与日志。
+		raw, _ := json.Marshal(map[string]any{"id": r.id, "object": "chat.completion.chunk",
+			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}}},
+			"usage":   r.usage})
 		r.emit(string(raw))
 	}
 	// 末段上游显式发了 [DONE]（正常收尾）就把它交给下游：StreamHint 只在「没见到 [DONE] 也
@@ -938,6 +975,11 @@ func (r *continueReader) canContinue(sawDone bool) bool {
 		// max_tokens，每回合 8192）。例外见 limitedButContinuable。
 		return false
 	case r.cutNoFinish(sawDone):
+		if r.pseudo {
+			// 伪流式：客户端只收到注释帧，换号比同账号盲重试更有价值
+			// （同一账号再撞一次仍是断流）。交给上层按 ErrStreamCut 处理。
+			return false
+		}
 		// 段无 finish 结束 = 上游偶发断流（线上实测：15 次续写里 1 次）。已产出内容时
 		// 允许一次盲重试：重试请求体把已收内容作为 assistant 前缀，幂等不重复。
 		// 主段同样给（此前只给 seg>0）——主段断流不是「请求本身失败」，它已经产出过

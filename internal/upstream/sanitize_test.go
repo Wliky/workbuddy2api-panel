@@ -157,19 +157,49 @@ func TestNormalAnthropicLinkNotRewritten(t *testing.T) {
 	}
 }
 
-// Codex instructions 首段：命中预告且整句改写，逐字指纹被破坏、语义保留。
+// Codex instructions 首段：命中预告且整句中性化，逐字指纹被破坏、语义保留。
 func TestCodexInstructionsRewritten(t *testing.T) {
 	out := sanitizeText(codexInstructions)
 	if strings.Contains(out, codexInstructions) {
 		t.Errorf("codex fingerprint still present: %q", out)
 	}
-	if !strings.Contains(out, "You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant.") {
-		t.Errorf("codex first sentence not rewritten: %q", out)
+	if !strings.HasPrefix(out, "You are a helpful AI assistant.") {
+		t.Errorf("codex first sentence not neutralized: %q", out)
 	}
 	// 其余两句原样保留，语义不变。
 	if !strings.Contains(out, "Codex CLI is an open source project led by OpenAI.") ||
 		!strings.Contains(out, "You are expected to be precise, safe, and helpful.") {
 		t.Errorf("codex remaining sentences altered: %q", out)
+	}
+}
+
+// 上游 #689：原文与 `CLI tool` 变体都是指纹，两种都必须整句中性化。
+// 改前本仓会把原文改写成 `CLI tool`（继续发指纹），此用例对两种拼写都断言
+// 「输出恰好是中性句」→ 先红后绿。
+func TestCodexIntroVariantsNeutralized(t *testing.T) {
+	const neutral = "You are a helpful AI assistant."
+	rest := "Codex CLI is an open source project led by OpenAI. You are expected to be precise, safe, and helpful."
+	for _, intro := range []string{
+		"You are a coding agent running in the Codex CLI, a terminal-based coding assistant.",
+		"You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant.",
+	} {
+		if got := sanitizeText(intro); got != neutral {
+			t.Fatalf("intro = %q want %q", got, neutral)
+		}
+		prompt := intro + " " + rest + "\n\nYour capabilities:\n\n- Receive user prompts."
+		want := neutral + " " + rest + "\n\nYour capabilities:\n\n- Receive user prompts."
+		got := sanitizeText(prompt)
+		if got != want {
+			t.Fatalf("embedded intro = %q want %q", got, want)
+		}
+		if again := sanitizeText(got); again != got {
+			t.Fatalf("not idempotent: %q -> %q", got, again)
+		}
+	}
+	// 只提产品、不构成身份句的正文是用户数据，不得动。
+	bare := "Codex CLI is an open source project led by OpenAI."
+	if got := sanitizeText(bare); got != bare {
+		t.Fatalf("bare mention rewritten: %q", got)
 	}
 }
 
@@ -366,11 +396,12 @@ func TestChatStreamWireBodyCodexInstructionsSanitized(t *testing.T) {
 	}
 	sys, _ := obj["messages"].([]any)[0].(map[string]any)["content"].(string)
 	if strings.Contains(sys, codexInstructions) ||
-		strings.Contains(sys, "in the Codex CLI, a terminal-based coding assistant.") {
+		strings.Contains(sys, "in the Codex CLI, a terminal-based coding assistant.") ||
+		strings.Contains(sys, "in the Codex CLI tool, a terminal-based coding assistant.") {
 		t.Errorf("wire body still contains codex fingerprint: %q", sys)
 	}
-	if !strings.Contains(sys, "running in the Codex CLI tool, a terminal-based") {
-		t.Errorf("codex rewrite missing on wire: %q", sys)
+	if !strings.HasPrefix(sys, "You are a helpful AI assistant.") {
+		t.Errorf("codex intro not neutralized on wire: %q", sys)
 	}
 	user, _ := obj["messages"].([]any)[1].(map[string]any)["content"].(string)
 	if user != "say ok" {
@@ -510,7 +541,7 @@ func TestPrepareBodyRewritesDeepSeekHarness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, _, _ := prepareBodyOpt(body, true, true, nil, nil, nil, "", nil, "", "", false, 0, "")
+	out, _, _ := prepareBodyOpt(body, true, true, nil, nil, nil, "", nil, "", "", false, 0, "", "")
 
 	var got map[string]any
 	if err := json.Unmarshal(out, &got); err != nil {
@@ -580,20 +611,22 @@ func TestBrandScopeIdentityLeavesUserMessages(t *testing.T) {
 	}
 }
 
-// TestBrandScopeDefaultGlobal 默认值：Client 未配置作用域时按 all 处理。
+// TestBrandScopeDefaultGlobal 默认值：Client 未配置作用域时只改身份消息（issue #318）。
+// 用户数据（user / assistant / tool）必须原样透传：这条规则是为 system 里的身份句写的，
+// 套到用户原文上会让「原样复述」「文件里的标识符」被静默改写。
 func TestBrandScopeDefaultGlobal(t *testing.T) {
 	var c Client
 	c.SanitizeFingerprints.Store(true)
-	if !c.brandScopeGlobal() {
-		t.Error("默认应为 all（brandScopeGlobal=true）")
-	}
-	c.SanitizeBrandScope.Store("identity")
 	if c.brandScopeGlobal() {
-		t.Error("identity 应返回 false")
+		t.Error("默认应为 identity（brandScopeGlobal=false）")
+	}
+	c.SanitizeBrandScope.Store("all")
+	if !c.brandScopeGlobal() {
+		t.Error("all 应返回 true")
 	}
 	c.SanitizeBrandScope.Store("")
-	if !c.brandScopeGlobal() {
-		t.Error("空值应回落 all")
+	if c.brandScopeGlobal() {
+		t.Error("空值应回落 identity")
 	}
 }
 
@@ -695,7 +728,7 @@ func TestPrepareBodyRewritesDshPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, _, _ := prepareBodyOpt(body, true, true, nil, nil, nil, "", nil, "", "", false, 0, "")
+	out, _, _ := prepareBodyOpt(body, true, true, nil, nil, nil, "", nil, "", "", false, 0, "", "")
 	if strings.Contains(string(out), "Tokens prefixed with @") {
 		t.Fatalf("出站 body 仍带指纹: %s", out)
 	}

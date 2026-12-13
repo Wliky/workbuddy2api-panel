@@ -258,7 +258,7 @@ func loginDeviceNonce() string {
 
 // loginDeviceToken 设备风控 token（X-Device-Token），用于 auth/state 的出站头。
 //
-// 真机（CN 5.9.3 / GL 5.9.4）该头恒为 `v3:<base64…>` 形态，由客户端 qimei 组件
+// 真机（CN / GL 同形）该头恒为 `v3:<base64…>` 形态，由客户端 qimei 组件
 // 本地生成后加密上报，**不是**能从 machineId 推导出来的东西。网关拿不到就返回空串，
 // 调用方据此不发该头——伪造一个假 token 比缺这个头更容易被判定为非客户端。
 //
@@ -669,6 +669,10 @@ func (p *Panel) saveLoginAuth(a *auth.Auth) (isNew bool, err error) {
 		return false, err
 	}
 	p.cfg.Pool.Add(a)
+	// 登录成功本身就是「RT 链路重新被证明」：撤掉重登前挂上的不可续期标记与 12153
+	// 连坐计数。Add 对已在池的号是原地复用旧 entry，不撤的话面板会一直显示
+	// 「不可续期」，甚至因此被保活排除在外，永远等不到能清它的那次 refresh（issue #370）。
+	p.cfg.Pool.ClearSessionDead(a.UID)
 	return isNew, nil
 }
 

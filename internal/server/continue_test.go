@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -82,6 +83,7 @@ func TestContinueReaderTextCutContinues(t *testing.T) {
 	// 携带的整个上下文重复计入，客户端按 usage 判上下文压力会提前压缩。
 	var usageFrames int
 	var usage map[string]any
+	var usageChoices []any
 	for _, f := range strings.Split(s, "\n\n") {
 		line, ok := strings.CutPrefix(f, "data: ")
 		if !ok || line == "" || line == "[DONE]" {
@@ -94,10 +96,16 @@ func TestContinueReaderTextCutContinues(t *testing.T) {
 		if u, ok := obj["usage"].(map[string]any); ok {
 			usageFrames++
 			usage = u
+			usageChoices, _ = obj["choices"].([]any)
 		}
 	}
 	if usageFrames != 1 {
 		t.Fatalf("usage 帧数=%d want 1:\n%s", usageFrames, s)
+	}
+	// 纯 usage 帧不能是 `"choices":[]`：规范允许，但严格客户端（Antigravity 等）
+	// 见到空数组就整轮报 "no choices in chunk"。
+	if len(usageChoices) == 0 {
+		t.Fatalf("usage 帧的 choices 不能是空数组:\n%s", s)
 	}
 	if usage["prompt_tokens"] != float64(20) || usage["completion_tokens"] != float64(12) || usage["total_tokens"] != float64(32) {
 		t.Fatalf("usage 合并=%v want prompt=20 completion=12 total=32", usage)
@@ -702,5 +710,32 @@ func TestContinueFrameUsesBareModel(t *testing.T) {
 	}
 	if !strings.Contains(s, `"finish_reason":"length"`) {
 		t.Fatalf("截断终态帧缺少 length:\n%s", s)
+	}
+}
+
+// TestContinueReaderPseudoCutYieldsErrStreamCut 伪流式：上游断流（无 finish_reason、
+// 无 data: [DONE]）不再同账号盲重试、也不补 length 终态，而是把 upstream.ErrStreamCut
+// 交给上层换号。改动前同一形态会先盲重试一次、失败后以 finish_reason=length 收尾。
+func TestContinueReaderPseudoCutYieldsErrStreamCut(t *testing.T) {
+	body := `{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`
+	cut := `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"content":"半句"}}]}` + "\n\n"
+	up, reqs := fakeContinueUpstream(t, func(call int) (int, string) {
+		t.Errorf("伪流式断流不应发续写请求，实际 call=%d", call)
+		return http.StatusInternalServerError, ""
+	})
+	r := newTestContinueReader(t, up, body, io.NopCloser(strings.NewReader(cut)))
+	r.pseudo = true
+	raw, err := io.ReadAll(r)
+	if !errors.Is(err, upstream.ErrStreamCut) {
+		t.Fatalf("err=%v，应为 upstream.ErrStreamCut", err)
+	}
+	if !strings.Contains(string(raw), "半句") {
+		t.Fatalf("断流前已读到的正文应可读出（由上层聚合后丢弃）:\n%s", raw)
+	}
+	if strings.Contains(string(raw), `"finish_reason"`) {
+		t.Fatalf("伪流式断流不应补终态帧:\n%s", raw)
+	}
+	if len(*reqs) != 0 {
+		t.Fatalf("不应发续写请求，实际 %d 次", len(*reqs))
 	}
 }

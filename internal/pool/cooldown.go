@@ -4,6 +4,7 @@
 package pool
 
 import (
+	"fmt"
 	"log"
 	"sort"
 	"strings"
@@ -440,6 +441,49 @@ func (p *Pool) BlockModelClear(uid, model string) {
 	p.dirty.Store(true)
 }
 
+// ClearCooldown 运维手动解冷却（面板「按模型解冻」入口，上游 #687）。
+//
+// model 非空：只删该模型的冷却条目。6004 重置墙钟、14003 短窗、11102 负缓存
+// 共用 modelCooldowns 这一张表，所以一次 delete 覆盖三类；同号其他模型与账号级
+// until 一律不动（解一个模型的冷却不该把整号放回池子）。
+// model 为空：走 clearCoolingLocked，清账号级 until/coolKind/reason/softStreak
+// 与全部模型条目。
+//
+// 两种情况都**不**动 disabled / paused / 熔断 / 连败降权——要「无条件恢复」走
+// Revive（state.go）。这是与 Revive 的刻意分工。
+//
+// 返回 false 仅表示 uid 不存在；条目本来就不存在时返回 true（幂等，面板可重试）。
+func (p *Pool) ClearCooldown(uid, model string) bool {
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return false
+	}
+	model = strings.TrimSpace(model)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return false
+	}
+	changed := false
+	if model == "" {
+		if !e.until.IsZero() || e.coolKind != 0 || e.softStreak != 0 || len(e.modelCooldowns) > 0 {
+			e.clearCoolingLocked()
+			changed = true
+		}
+	} else if _, exists := e.modelCooldowns[model]; exists {
+		delete(e.modelCooldowns, model)
+		if len(e.modelCooldowns) == 0 {
+			e.modelCooldowns = nil // 与 clearRoutingModelCooldownsLocked 同形：空表回落 nil，落盘省略
+		}
+		changed = true
+	}
+	if changed {
+		p.dirty.Store(true)
+	}
+	return true
+}
+
 // ModelBlockStatus 描述某模型在全池范围内因模型级冷却而不可选的情况。
 type ModelBlockStatus struct {
 	Blocked bool      // true = 每个非禁用账号都对该模型处于冷却中
@@ -650,3 +694,50 @@ func nextDay4AM(now time.Time) time.Time {
 // 任务每 5 分钟到达这里，全清会把限流冷却实际寿命压到一个刷新周期内）。
 // 注意：不碰熔断器——熔断到期（breakerUntil 过期）或下次 chat 成功（NoteSuccess）才恢复。
 // reviveCoolingLocked 已迁至 transition.go（状态机迁移唯一权威实现）。
+
+// QuotaWindowReasonPrefix 是「按上游窗口百分比主动停车」写进 modelCooldowns 的
+// Reason 前缀（#305）。服务端据此把「全池该模型都被它挡住」判成额度类而不是
+// 普通模型阻塞——两种情形给客户端的建议相反（等窗口重置 vs 换模型）。
+const QuotaWindowReasonPrefix = "quota window "
+
+// NoteModelQuota 上游 usage.quota 报来该 (账号, 模型) 24h 窗口已用 percent、窗口在
+// resetAt 结束；达到 pool.model_quota_skip_percent 就把这个组合停车到 resetAt。
+//
+// 与 6004 共用同一张模型冷却表：选号跳过、面板可见、到点由窗口探针重新起窗，
+// 差别只是「不用先撞一次墙」——上游把百分比放在每条响应的 usage 里，撞墙前就能避开。
+//
+// 两个已知边界：percent 是整数（1% 粒度），阈值以下仍会烧到接近耗尽；shared_models
+// 非空（多模型共享一个窗口）时只停当前这个模型，兄弟模型照样能烧同一份额度。
+func (p *Pool) NoteModelQuota(uid, model string, percent int, resetAt time.Time) {
+	if uid == "" || model == "" || percent <= 0 || resetAt.IsZero() {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.modelQuotaSkipPercent <= 0 || percent < p.modelQuotaSkipPercent {
+		return
+	}
+	now := time.Now()
+	if !resetAt.After(now) {
+		return // 窗口已经结束：下一条响应会给出新的百分比，不必留一条过期停车
+	}
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	if old, ok := e.modelCooldowns[model]; ok && !old.AuditOnly && old.Until.After(resetAt) {
+		return // 已有更晚的截止（6004 原文会比我们先到）：保留它，不缩短
+	}
+	if e.modelCooldowns == nil {
+		e.modelCooldowns = map[string]modelCooldown{}
+	}
+	e.modelCooldowns[model] = modelCooldown{
+		Until:   resetAt,
+		ResetAt: resetAt,
+		Reason:  fmt.Sprintf("%s%d%% used", QuotaWindowReasonPrefix, percent),
+	}
+	p.dirty.Store(true)
+	// 一行 INFO：停车是主动避让，运维得能看出「这个号这个模型为什么突然不接了」。
+	log.Printf("INFO: [pool] quota window: %s model=%s %d%% used (threshold %d%%), parked until %s",
+		logfmt.Label(uid, e.a.Nickname), model, percent, p.modelQuotaSkipPercent, resetAt.Format(time.RFC3339))
+}

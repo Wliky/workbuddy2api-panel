@@ -114,7 +114,7 @@ try {
 		t.Fatal(err)
 	}
 	hf.Close()
-	for _, hash := range []string{"#taskscenter", "#accounts", "#usage", "#models", "#config", "#logs", "#packages", "#modelrules"} {
+	for _, hash := range []string{"#taskscenter", "#accounts", "#usage", "#models", "#agents", "#config", "#logs", "#packages", "#modelrules"} {
 		cmd := exec.Command(node, hf.Name(), "app.js")
 		cmd.Dir = "." // 测试工作目录 = internal/panel
 		cmd.Env = append(os.Environ(), "SMOKE_HASH="+hash)
@@ -350,7 +350,7 @@ console.log('task row name fallback passed');`
 	}
 }
 
-// 模型限流时间必须同时支持上游 reset_at、网关 until 和无重置时间三种形态。
+// 模型限流映射时间必须同时支持上游 reset_at、网关 until 和无重置时间三种形态。
 func TestAppJSRateLimitMeta(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -419,6 +419,7 @@ if ([escStart, escEnd, start, end].some(v => v < 0)) throw new Error('error summ
 const els = {};
 const store = { 'wb2api.errReadAt': '1700000000' };
 const ctx = { String, Math, localStorage: { getItem: k => (k in store ? store[k] : null) },
+  remarkLabel: s => s,
   $: id => (els[id] = els[id] || { innerHTML: '', textContent: '' }) };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + src.slice(escStart, escEnd) + src.slice(start, end) +
@@ -472,9 +473,9 @@ const fmtEnd = src.indexOf('function usStat(');
 const reqStart = src.indexOf('function requestLogText');
 const reqEnd = src.indexOf('function fmtBytes');
 if ([escStart, escEnd, fmtStart, fmtEnd, reqStart, reqEnd].some(v => v < 0)) throw new Error('request log helpers not found');
-const ctx = { Date, Number, String, Math, RegExp, isNaN };
+const ctx = { Date, Number, String, Math, RegExp, isNaN, remarkLabel: s => (s || '—') };
 vm.createContext(ctx);
-vm.runInContext("'use strict';\n" + 
+vm.runInContext("'use strict';\n" +
   src.slice(escStart, escEnd) + src.slice(fmtStart, fmtEnd) + src.slice(reqStart, reqEnd) +
   '\nthis.requestLogText=requestLogText;',
   ctx
@@ -506,6 +507,57 @@ process.stdout.write(JSON.stringify({
 	want := `{"good":` + strconv.Quote(text) + `,"noSource":` + strconv.Quote(noSource) + `,"cached":` + strconv.Quote(cached) + `}`
 	if strings.TrimSpace(string(out)) != want {
 		t.Fatalf("request log formatting=%s want %s", out, want)
+	}
+}
+
+// 请求记录 CSV 导出：RFC 4180 转义、公式注入防护、BOM + CRLF，列序与表格一致。
+func TestAppJSRequestCsvExport(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; request csv export test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('const REQ_CSV_HEADER');
+const end = src.indexOf('/* renderRequestTable');
+if (start < 0 || end < 0) throw new Error('request csv helpers not found');
+const ctx = { Date, Number, String, Math, RegExp, isNaN };
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(start, end) +
+  '\nthis.reqCsvText=reqCsvText;', ctx);
+const time = new Date(2026, 8, 28, 14, 5, 6).toISOString();
+const rows = [
+  { time, status: 200, outcome: 'success', model: 'glm-5.3', account: '账号(uid8)',
+    client_ip: '203.0.113.7', user_agent: 'claude-cli/2.1.231 (external, cli)',
+    duration_ms: 1250, total_tokens: 2300, credit_known: true, credit: 0.12, request_id: 'req-1' },
+  { time: '', status: 0, outcome: '', model: '', account: '=SUM(A1)', client_ip: '',
+    user_agent: 'a,"b"\nline', duration_ms: 0, prompt_tokens: 10, completion_tokens: 5,
+    credit_known: false, request_id: '' },
+  { time, status: 499, outcome: 'interrupted', model: 'global:glm-5.3', model_eff: 'glm-5.3-sg',
+    account: '+8613800000000', client_ip: '\t=cmd', user_agent: '@evil', duration_ms: 15000,
+    total_tokens: 0, credit_known: true, credit: 0, request_id: '-1' },
+];
+// BOM 在 JSON 里传输不便，换成标记串后再比对
+process.stdout.write(JSON.stringify({ csv: ctx.reqCsvText(rows).replace(/\uFEFF/g, '<BOM>') }));`
+	f, err := os.CreateTemp(t.TempDir(), "request-csv-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("request csv export node test failed: %v\n%s", err, out)
+	}
+	want := "<BOM>time_local,result,model,account,client_ip,user_agent,duration_ms,total_tokens,credit,request_id\r\n" +
+		"2026-09-28 14:05:06,200 成功,glm-5.3,账号(uid8),203.0.113.7,\"claude-cli/2.1.231 (external, cli)\",1250,2300,0.12,req-1\r\n" +
+		",,,\"'=SUM(A1)\",,\"a,\"\"b\"\"\nline\",0,15,,\r\n" +
+		"2026-09-28 14:05:06,499 中断,global:glm-5.3->glm-5.3-sg,\"'+8613800000000\",\"'\t=cmd\",\"'@evil\",15000,0,0,\"'-1\"\r\n"
+	if got := `{"csv":` + strconv.Quote(want) + `}`; strings.TrimSpace(string(out)) != got {
+		t.Fatalf("request csv=%s want %s", out, got)
 	}
 }
 
@@ -845,6 +897,8 @@ const ctx = {
   CHART_FALLBACK_W: 760,
   BH_COLORS: ['#111', '#222', '#333'],
   overviewData: { accounts: [] },
+  remarkName: (uid, html) => html,
+  remarkText: (uid, name) => name,
   getComputedStyle: () => ({ paddingLeft: '0', paddingRight: '0' }),
   document: { getElementById: id => (id === 'bhDailyLegend' ? legendHost : host) },
   $: id => (id === 'bhDailyLegend' ? legendHost : host),
@@ -1097,6 +1151,8 @@ const ctx = {
   $: () => host,
   esc: s => String(s),
   fmtTok: n => String(n),
+  remarkName: (uid, html) => html,
+  remarkText: (uid, name) => name,
 };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + src.slice(start, end) +
@@ -1255,6 +1311,272 @@ func TestIndexHTMLConfigInputsUnique(t *testing.T) {
 		if n > 1 {
 			t.Errorf("input name=%q 出现 %d 次（同名会互相覆盖，只保留一个）", name, n)
 		}
+	}
+}
+
+// TestAppJSRealmCreditsSummary 首页按国内版 / 国际版分别汇总当前可用积分与 7 日内到期总量，无到期时显示「7日内到期 0」。
+func TestAppJSRealmCreditsSummary(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; realm credits summary test skipped")
+	}
+	script := `const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const s = src.indexOf('function summarizeRealmCredits(');
+const e = src.indexOf("$('accBody').addEventListener('click'");
+assert.ok(s >= 0 && e > s, 'summarizeRealmCredits block not found');
+const els = {};
+const $ = id => (els[id] = els[id] || { textContent: '', className: '', style: {} });
+const ctx = { Date, Number, Math, String, Array, Object, isFinite, $ };
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(s, e) + '\nthis.sum=summarizeRealmCredits;this.fmt=formatRealmCreditVal;this.exp=formatRealmExpiry;this.tile=renderRealmCreditTile;', ctx);
+
+const nowMs = Date.parse('2026-12-05T12:00:00+08:00');
+const mixed = ctx.sum([
+  { realm: 'cn', credits: 1200, credits_total: 3000, credits_expiry_buckets: [{ date: '2026-12-06', remain: 30 }, { date: '2026-12-10', remain: 40 }, { date: '2026-12-25', remain: 500 }] },
+  { realm: 'cn', credits: 300, credits_total: 1000, credits_expiry_buckets: [{ date: '2026-12-06', remain: 20 }] },
+  { realm: 'global', credits: 500, credits_total: 1000, credits_earliest_expiry: '2026-12-18T10:00:00+08:00', credits_earliest_remaining: 150 },
+  { realm: 'cn', credits: 0, credits_total: -1 },
+], nowMs);
+assert.equal(mixed.cn.count, 3);
+assert.equal(mixed.cn.rem, 1500);
+assert.equal(mixed.cn.unlimited, 1);
+assert.equal(mixed.cn.exp7, 90);
+assert.equal(mixed.cn.earliestDate, '2026-12-06');
+assert.equal(mixed.cn.earliestDays, 1);
+assert.equal(mixed.cn.earliestAmt, 50);
+
+assert.equal(mixed.global.count, 1);
+assert.equal(mixed.global.rem, 500);
+assert.equal(mixed.global.exp7, 0);
+
+assert.equal(mixed.total.rem, 2000);
+assert.equal(mixed.total.exp7, 90);
+
+ctx.tile('cnV', 'cnM', 'cnE', mixed.cn);
+assert.equal(els.cnV.textContent, '1,500 · 含不限量');
+assert.ok(!els.cnV.textContent.includes('/'), 'should not show historical credits_total');
+assert.ok(els.cnM.textContent.includes('3 账号') && els.cnM.textContent.includes('含 1 不限量'));
+assert.equal(els.cnE.textContent, '7日内到期 90（明日 50）');
+assert.equal(els.cnE.className, 'rexp warn');
+
+// 单日到期（7 日后 12-12）应明确写「到期」而不是裸写「7日后」
+const singleDay = ctx.sum([{ realm: 'cn', credits: 100, credits_expiry_buckets: [{ date: '2026-12-12', remain: 31 }] }], nowMs);
+ctx.tile('sdV', 'sdM', 'sdE', singleDay.cn);
+assert.equal(els.sdE.textContent, '7日内到期 31（12-12 到期）');
+assert.equal(els.sdE.className, 'rexp warn');
+
+// 7 日内无到期时固定显示「7日内到期 0」
+ctx.tile('glV', 'glM', 'glE', mixed.global);
+assert.equal(els.glV.textContent, '500');
+assert.equal(els.glE.textContent, '7日内到期 0');
+assert.equal(els.glE.className, 'rexp');
+
+const empty = ctx.sum([], nowMs);
+assert.equal(ctx.fmt(empty.total, true), '0');
+assert.equal(ctx.fmt(empty.global, false), '—');
+ctx.tile('emV', 'emM', 'emE', empty.global);
+assert.equal(els.emE.textContent, '暂无账号');
+console.log('OK');`
+	f, err := os.CreateTemp(t.TempDir(), "realmcred-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput(); err != nil {
+		t.Fatalf("realm credits summary test failed: %v\n%s", err, out)
+	}
+}
+
+// TestAppJSAccountCreditsNoProgressBar 账号池积分列只展示当前积分数字，不渲染进度条。
+func TestAppJSAccountCreditsNoProgressBar(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; account credits bar test skipped")
+	}
+	script := `const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const s = src.indexOf('function renderAccounts(list) {');
+const e = src.indexOf('// renderModelLocks');
+assert.ok(s >= 0 && e > s, 'renderAccounts block not found');
+const els = {};
+const el = k => (els[k] = els[k] || { textContent: '', value: '', innerHTML: '', querySelectorAll: () => [] });
+const stubs = {
+  document: { activeElement: null },
+  lastAccountsList: [], accRealmFilter: 'all',
+  accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {}, syncStateFilter: () => {}, ACC_STATES: [], accStateFilter: '',
+  esc: x => String(x == null ? '' : x),
+  remarkName: (uid, name) => name,
+  rateLimitRowsHtml: () => '',
+  disabledKind: () => null, disabledAge: () => '',
+  ago: () => '刚刚', dur: () => '12m',
+  formatTokenCount: () => '0', formatLatency: () => '-', formatRate: () => '-',
+  accountProxyHTML: () => '',
+  $: el,
+  setHTML: (node, html) => { node.innerHTML = html; },
+};
+vm.createContext(stubs);
+vm.runInContext('let lastAccountsList = []; let accRealmFilter = "all";\n' + src.slice(s, e) + '\nthis.render = renderAccounts;', stubs);
+stubs.render([{ uid: 'u1', nickname: 'N1', realm: 'cn', credits: 1234, credits_total: 5000, success_count: 1, err_total: 0, in_flight: 0 }]);
+const html = el('accBody').innerHTML;
+assert.ok(html.includes('<td class="cred"') && html.includes('<div class="n">1,234</div>'), 'expected formatted credits without total');
+assert.ok(!html.includes('class="bar"'), 'credits cell must not render progress bar');
+console.log('OK');`
+	f, err := os.CreateTemp(t.TempDir(), "acccred-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput(); err != nil {
+		t.Fatalf("account credits bar test failed: %v\n%s", err, out)
+	}
+}
+
+// TestIndexHTMLIdsUnique 防止重复拼接弹窗/视图导致 DOM 出现同名 id（如曾重复两份 #remarkVeil / #vcVeil）。
+func TestIndexHTMLIdsUnique(t *testing.T) {
+	raw, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`\sid="([A-Za-z0-9_-]+)"`)
+	seen := map[string]int{}
+	for _, m := range re.FindAllStringSubmatch(string(raw), -1) {
+		seen[m[1]]++
+	}
+	if len(seen) == 0 {
+		t.Fatal("未从 index.html 扫到任何 id")
+	}
+	for id, n := range seen {
+		if n > 1 {
+			t.Errorf("index.html 中 id=%q 出现 %d 次（必须唯一）", id, n)
+		}
+	}
+}
+
+// TestAppJSAccountProxyHiddenWhenEmpty 代理池为空且账号为默认随机时，不渲染多余的代理下拉框。
+func TestAppJSAccountProxyHiddenWhenEmpty(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; account proxy test skipped")
+	}
+	script := `const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const s = src.indexOf('const PROXY_STATES');
+const e = src.indexOf('function populateProxySelect(');
+assert.ok(s >= 0 && e > s, 'accountProxyHTML block not found');
+const ctx = { Array, esc: x => String(x == null ? '' : x), proxyData: null };
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(s, e) + '\nthis.accountProxyHTML=accountProxyHTML;', ctx);
+ctx.proxyData = { proxies: [], bindings: {} };
+assert.equal(ctx.accountProxyHTML('u1'), '', 'empty proxies should hide random dropdown');
+ctx.proxyData = { proxies: [], bindings: { u1: { mode: 'direct' } } };
+assert.ok(ctx.accountProxyHTML('u1').includes('<select'), 'explicit direct binding stays visible');
+ctx.proxyData = { proxies: [{ id: 'p1', name: 'P1', status: 'healthy' }], bindings: {} };
+assert.ok(ctx.accountProxyHTML('u1').includes('<select'), 'non-empty proxies renders dropdown');
+console.log('OK');`
+	f, err := os.CreateTemp(t.TempDir(), "accproxy-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput(); err != nil {
+		t.Fatalf("accountProxyHTML test failed: %v\n%s", err, out)
+	}
+}
+
+// TestAppJSLogsMergedTabsAndCsvWiring 钉住运行日志三页签合并、旧 #events 重定向、CSV 导出绑定与折叠区块。
+func TestAppJSLogsMergedTabsAndCsvWiring(t *testing.T) {
+	htmlBytes, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlBytes)
+	for _, forbidden := range []string{`id="view-events"`, `href="#events"`, `<details class="box exp-box" open`, `id="creditHistDetails" open`} {
+		if strings.Contains(html, forbidden) {
+			t.Errorf("index.html 不应包含 %q", forbidden)
+		}
+	}
+	for _, required := range []string{
+		`class="hero-grid"`,
+		`<details class="box exp-box">`,
+		`id="logTabs"`,
+		`data-ltab="events"`,
+		`data-ltab="errors"`,
+		`data-ltab="sys"`,
+		`id="errTabBadge"`,
+		`id="btnReqCsv"`,
+		`<details class="box credit-hist-box" id="creditHistDetails">`,
+	} {
+		if !strings.Contains(html, required) {
+			t.Errorf("index.html 缺少 %q", required)
+		}
+	}
+
+	appBytes, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := string(appBytes)
+	if strings.Contains(app, "checkAuthGate") {
+		t.Error("app.js 不应保留冗余的 checkAuthGate")
+	}
+	if !strings.Contains(app, "if (v === 'events') {\n    v = 'logs';") {
+		t.Error("go() 应将旧路由 #events 重定向到 logs")
+	}
+	if !strings.Contains(app, "reqCsvText(eventRows)") {
+		t.Error("#btnReqCsv 应通过 reqCsvText(eventRows) 导出过滤后的请求事件")
+	}
+
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; renderEventTable empty-filter check skipped")
+	}
+	script := `const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const s = src.indexOf('function renderEventTable() {');
+const e = src.indexOf('function eventEffortPill(');
+assert.ok(s >= 0 && e > s, 'renderEventTable block not found');
+const els = {
+  eventTableBody: { innerHTML: '' },
+  eventBadge: { textContent: '' },
+  eventFilterModel: { value: 'missing-model' },
+  eventFilterAccount: { value: '' },
+  eventFilterStatus: { value: '' },
+};
+const ctx = {
+  $: id => els[id] || null,
+  setHTML: (node, html) => { node.innerHTML = html; },
+  remarkLabel: s => s,
+  rawEventsData: [{ id: 'ev1', model: 'gpt-4o', account: 'a1', status: 200, ok: true, time: '2026-12-05T12:00:00Z' }],
+  eventRows: [{ id: 'stale-row' }],
+  reqFilter: { q: '' },
+  reqMatch: () => true,
+};
+vm.createContext(ctx);
+vm.runInContext(src.slice(s, e) + '\nthis.renderEventTable = renderEventTable;', ctx);
+ctx.renderEventTable();
+assert.equal(ctx.eventRows.length, 0, 'renderEventTable must clear eventRows when filtered list is empty');
+assert.equal(els.eventBadge.textContent, '共 0 条事件');
+console.log('OK');`
+	f, err := os.CreateTemp(t.TempDir(), "evcsv-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput(); err != nil {
+		t.Fatalf("renderEventTable empty-filter test failed: %v\n%s", err, out)
 	}
 }
 
@@ -1694,6 +2016,8 @@ const ctx = {
     querySelector: () => null,   // 无按钮桩 → applyRestToggle 取不到按钮直接返回
   }),
   esc: s => String(s == null ? '' : s),
+  remarkName: (uid, html) => html,
+  remarkText: (uid, name) => name,
   fmtTok: v => String(v == null ? 0 : v),
   pkExpiryDateTime: ms => new Date(ms).toISOString(),   // 只取前 10 位，时区口径由真函数负责
 };
@@ -1759,9 +2083,8 @@ process.stdout.write(JSON.stringify({
 	}
 }
 
-// 账号备注：键取 uid 前 8 位（与 renderUsageDim 账号维度、积分扣除表的 uid 前缀同源，
-// 三个表格因此能直接 join）；有备注时备注当主标识、原昵称作浅色虚体跟随；备注来自本机
-// 输入，必须转义后才能拼进 innerHTML。
+// 账号备注：值来自服务端 overviewData.accounts[].remark（完整 uid）；有备注时备注当
+// 主标识、原昵称作浅色虚体跟随；备注是用户输入，必须转义后才能拼进 innerHTML。
 func TestAppJSRemarkName(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -1772,26 +2095,44 @@ const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const escStart = src.indexOf('function esc(');
 const escEnd = src.indexOf('function ago(');
-const start = src.indexOf('function remarkKey(');
-const end = src.indexOf('function storeRemarks(');
+const start = src.indexOf('// 账号记录（服务端 overview 快照');
+const end = src.indexOf('/* 旧版本机备注迁移');
 if (escStart < 0 || escEnd < 0) throw new Error('esc helpers not found');
 if (start < 0 || end < 0) throw new Error('remark helpers not found');
 const ctx = { String, RegExp, Number };
 vm.createContext(ctx);
-vm.runInContext("'use strict';\n" + 
+vm.runInContext("'use strict';\n" +
   src.slice(escStart, escEnd) + src.slice(start, end) +
-  '\nconst REM = {abcdef12: "JTOL", deadbeef: "<b>x</b>"};' +
-  '\nfunction remarksAll() { return REM; }' +
-  '\nthis.remarkKey=remarkKey; this.remarkName=remarkName;',
+  '\nconst overviewData = { accounts: [ ' +
+  '{ uid: "abcdef1234567890", nickname: "张三", remark: "JTOL" }, ' +
+  '{ uid: "deadbeef00001111", remark: "<b>x</b>" }, ' +
+  '{ uid: "beef000000000002", nickname: "<i>昵称</i>" }, ' +
+  '{ uid: "beef000000000003", nickname: "   " }, ' +
+  '{ uid: "cafe000000000001", remark: "撞车A" }, ' +
+  '{ uid: "cafe000000000002", remark: "撞车B" } ] };' +
+  '\nthis.remarkName=remarkName; this.remarkText=remarkText; this.remarkLabel=remarkLabel; this.remarkSysLog=remarkSysLog;',
   ctx
 );
 process.stdout.write(JSON.stringify({
-  key: ctx.remarkKey('ABCDEF1234567890'),
-  short: ctx.remarkKey('abc'),
-  empty: ctx.remarkKey(null),
-  remarked: ctx.remarkName('abcdef12', '张三'),
-  plain: ctx.remarkName('zzzzzzzz', '张三'),
-  escaped: ctx.remarkName('deadbeef', 'n'),
+  remarked: ctx.remarkName('abcdef1234567890', '张三'),
+  byFullUID: ctx.remarkName('deadbeef00001111', 'n'),
+  plain: ctx.remarkName('zzzzzzzzzzzzzzzz', '张三'),
+  empty: ctx.remarkName(null, 'x'),
+  escaped: ctx.remarkName('deadbeef00001111', 'n'),
+  // 没写备注的账号：显示名回落到服务端昵称，而不是各页面自己拼的 uid8。
+  nickOnly: ctx.remarkName('beef000000000002', 'beef0000'),
+  nickBlank: ctx.remarkName('beef000000000003', 'beef0000'),
+  textRemarked: ctx.remarkText('abcdef1234567890', '张三'),
+  textPlain: ctx.remarkText('zzzzzzzzzzzzzzzz', '张三'),
+  textNickOnly: ctx.remarkText('beef000000000002', 'beef0000'),
+  textNickBlank: ctx.remarkText('beef000000000003', 'beef0000'),
+  labelUnique: ctx.remarkLabel('张三(abcdef12)'),
+  labelShown: ctx.remarkLabel('张三(abcdef12)', '张三'),
+  labelCollision: ctx.remarkLabel('撞车(cafe0000)'),
+  labelMissing: ctx.remarkLabel('路人(99999999)'),
+  labelNoParen: ctx.remarkLabel('—'),
+  sysLogHit: ctx.remarkSysLog('WARN: chat acct=张三(abcdef12) 429'),
+  sysLogOther: ctx.remarkSysLog('WARN: chat acct=路人(99999999) 429'),
 }));`
 	f, err := os.CreateTemp(t.TempDir(), "remark-name-*.cjs")
 	if err != nil {
@@ -1805,16 +2146,21 @@ process.stdout.write(JSON.stringify({
 	if err != nil {
 		t.Fatalf("remark name node test failed: %v\n%s", err, out)
 	}
-	const want = `{"key":"ABCDEF12","short":"abc","empty":"","remarked":"JTOL<span class=\"rm-ghost\">张三</span>","plain":"张三","escaped":"&lt;b&gt;x&lt;/b&gt;<span class=\"rm-ghost\">n</span>"}`
+	const want = `{"remarked":"JTOL<span class=\"rm-ghost\">张三</span>","byFullUID":"&lt;b&gt;x&lt;/b&gt;<span class=\"rm-ghost\">n</span>","plain":"张三","empty":"x","escaped":"&lt;b&gt;x&lt;/b&gt;<span class=\"rm-ghost\">n</span>",` +
+		`"nickOnly":"&lt;i&gt;昵称&lt;/i&gt;","nickBlank":"beef0000",` +
+		`"textRemarked":"JTOL 张三","textPlain":"张三",` +
+		`"textNickOnly":"<i>昵称</i>","textNickBlank":"beef0000",` +
+		`"labelUnique":"JTOL 张三(abcdef12)","labelShown":"JTOL 张三",` +
+		`"labelCollision":"撞车(cafe0000)","labelMissing":"路人(99999999)","labelNoParen":"—",` +
+		`"sysLogHit":"WARN: chat acct=JTOL 张三(abcdef12) 429",` +
+		`"sysLogOther":"WARN: chat acct=路人(99999999) 429"}`
 	if strings.TrimSpace(string(out)) != want {
 		t.Fatalf("remark name=%s\nwant %s", strings.TrimSpace(string(out)), want)
 	}
 }
 
-// 备注与折叠的接线齐备性：少一个 id 或漏一个 localStorage 键，表现为「按钮点了没反应」，
+// 备注与分组的接线齐备性：少一个 id 或一条接口接线，表现为「按钮点了没反应 / 保存不上」，
 // 而 Go 编译、JS 语法检查、顶层冒烟都发现不了（脚本能正常跑，只是挂不上）。
-// 本仓只取了 PR #178 的备注部分（积分到期折叠未移植：到期提醒已重做为图表式），
-// 故这里只查备注相关 id / 键 / 函数。
 func TestPanelRemarkWiring(t *testing.T) {
 	html, err := os.ReadFile("index.html")
 	if err != nil {
@@ -1833,20 +2179,28 @@ func TestPanelRemarkWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
+		// 旧版本机备注只用于「上传」迁移，不再作为展示真值。
 		"LS_REMARKS = 'wb2api.remarks.v1'",
-		"function remarkKey(",
 		"function remarkName(",
-		"function storeRemarks(",
-		// 行内「备注」按钮 + 分发 + 单账号过滤 + 合并保存：少任一处，行内按钮点了没反应
-		// 或保存后别的号备注被清空，而 Go 编译与 JS 语法检查都发现不了。
+		"function remarkMigrateMap(",
+		// 没写备注的账号显示服务端昵称：判定收在 remarkName / remarkText 内部，
+		// 调用点传的名字只作最后一档兜底。少掉 nicknameOf 就退回各页面各拼 uid8。
+		"function nicknameOf(",
+		"function accountOf(",
+		// 只有一列账号标识的表（限流明细 / 配额扫描 / 用量按账号）要同时看到昵称和
+		// uid，否则昵称顶掉 uid 之后定位不到是哪个号。
+		"function remarkNameWithUID(", // 行内「备注」按钮 + 分发 + 单账号过滤 + 只提交改动行：
+		// 少任一处，行内按钮点了没反应或保存后改不动。
 		`data-a="remark"`,
 		"if (a === 'remark') { openRemarks(u); return; }",
-		"rows = rows.filter(r => r.key === k);",
-		"const map = Object.assign({}, remarksAll());",
-		// 分组（issue #159）：编辑器里的分组输入 + 只提交改动行的 POST 接线。
-		// 少任一处，分组填了保存不上而界面显示成功（备注是本机的，不会跟着报错）。
+		"rows = rows.filter(r => r.uid === onlyUID);",
+		// 备注与分组都打服务端接口，按完整 uid 存。
 		`data-guid="`,
-		`'/group', { method: 'POST', body: JSON.stringify({ group }) }`,
+		`'/' + kind, { method: 'POST', body: JSON.stringify(body) }`,
+		`changed.push([uid, 'remark', { remark: v }]);`,
+		`changed.push([uid, 'group', { group: v }]);`,
+		// 服务端清空全部备注前必须先列出对象并确认，不能静默清空。
+		"const rows = ((overviewData && overviewData.accounts) || []).filter(s => s.uid && s.remark);",
 	} {
 		if !bytes.Contains(js, []byte(want)) {
 			t.Fatalf("app.js 缺少 %s", want)
@@ -2036,13 +2390,16 @@ const ctx = {
   expBody: { innerHTML: '', querySelector: () => null }, expNote: { textContent: '' },
   expTotalBody: { innerHTML: '' }, expTotalNote: { textContent: '' },
   esc: s => String(s), fmtTok: n => String(n),
+  remarkName: (uid, html) => html,
+  remarkText: (uid, name) => name,
   pkExpiryDateTime: ms => new Date(ms).toISOString(),
 };
 ctx.$ = id => ctx[id];
 vm.createContext(ctx);
 // 展开态恢复另有专测；这里只断言快照/排序/兜底渲染（桩无按钮 → applyRestToggle 直接返回）。
 vm.runInContext("'use strict';\n" + 'const restOpen = Object.create(null);\n' +
-  src.slice(start, end) + '\nthis.renderExpirySnapshot=renderExpirySnapshot;', ctx);
+  src.slice(start, end) +
+  '\nthis.renderExpirySnapshot=renderExpirySnapshot;this.applyFrozenToggle=applyFrozenToggle;', ctx);
 const day = n => {
   const d = new Date(Date.now() + n * 86400000);
   const parts = new Intl.DateTimeFormat('en-US', {
@@ -2116,6 +2473,201 @@ process.stdout.write(JSON.stringify({
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expiry snapshot 输出缺少 %q: %s", want, got)
+		}
+	}
+}
+
+// TestAppJSAccStateFilterPref 账号池的鉴权状态筛选必须接 #160 的本机偏好：
+// 首访（无偏好）仍是「全部状态」；选过「正常」后刷新能恢复；选中值在新池里不存在时
+// 退回全部并清掉偏好；5s 轮询带来的空快照不能把偏好误清（renderAccounts 会传 []）。
+func TestAppJSAccStateFilterPref(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; acc state filter pref test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('/* 鉴权状态筛选（issue #338）');
+const end = src.indexOf('/* syncGroupFilter 按当前账号列表');
+if (start < 0 || end < 0) throw new Error('acc state filter block not found');
+function make(pref, list) {
+  const store = pref ? { accState: pref } : {};
+  const sel = { value: '', innerHTML: '' };
+  const ctx = {
+    Array, String, JSON,
+    esc: s => String(s),
+    setHTML: (el, html) => { el.innerHTML = html; },
+    prefGet: k => store[k] || '',
+    prefSet: (k, v) => { if (v) store[k] = v; else delete store[k]; },
+    lastAccountsList: list,
+    $: id => (id === 'accStateFilter' ? sel : null),
+  };
+  vm.createContext(ctx);
+  vm.runInContext("'use strict';\n" + src.slice(start, end) +
+    '\nthis.getFilter=()=>accStateFilter;this.setFilter=v=>{accStateFilter=v};' +
+    'this.syncStateFilter=syncStateFilter;' +
+    'this.prefSet=prefSet;this.prefGet=prefGet;', ctx);
+  return { ctx, sel, store };
+}
+// 1) 恢复：偏好 ok，池里有正常/禁用两种 → 选中 ok，下拉含两项计数。
+const r = make('ok', [{ auth_state: 'ok' }, { auth_state: 'disabled' }, { auth_state: 'ok' }]);
+r.ctx.syncStateFilter();
+// 2) 陈旧偏好：偏好 reauth 但池里没有该状态 → 退回全部并删键。
+const s = make('reauth', [{ auth_state: 'ok' }]);
+s.ctx.syncStateFilter();
+// 3) 空快照：偏好 ok + 账号列表为空 → 不清偏好（轮询偶发空 payload 的守卫）。
+const e = make('ok', []);
+e.ctx.syncStateFilter();
+const emptyPref = e.store.accState;
+// 4) 清除动作：选「全部状态」= 空值 → prefSet 删键（#193 同口径）。
+e.ctx.prefSet('accState', '');
+process.stdout.write(JSON.stringify({
+  restore: r.ctx.getFilter(),
+  restoreOpts: r.sel.innerHTML.includes('正常 (2)') && r.sel.innerHTML.includes('其它禁用 (1)'),
+  restoreValue: r.sel.value,
+  staleReset: s.ctx.getFilter() === '',
+  stalePrefCleared: !s.store.accState,
+  staleValue: s.sel.value === '',
+  emptyKept: e.ctx.getFilter() === 'ok',
+  emptyPrefKept: emptyPref === "ok",
+  clearDeletes: !e.store.accState,
+  wired: src.includes("prefGet('accState')") &&
+    src.includes("prefSet('accState', accStateFilter)"),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "acc-state-pref-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("acc state pref node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"restore":"ok"`, `"restoreOpts":true`, `"restoreValue":"ok"`,
+		`"staleReset":true`, `"stalePrefCleared":true`, `"staleValue":true`,
+		`"emptyKept":true`, `"emptyPrefKept":true`, `"clearDeletes":true`, `"wired":true`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("acc state pref 输出缺少 %q: %s", want, got)
+		}
+	}
+}
+
+// TestAppJSExpiryFrozenAccounts 禁用 / 暂停的号必须单列、不进跨账号合计：
+// 它们不参与选号，积分无法消耗，混进「该日到期」只会制造假压力（实测占未到期批次 35%）。
+// 同时断言行内保留日期与金额、日均需耗留 —、分组独立收起（不与「其余账号」共用状态），
+// 以及只有冻结号时可用组给出明确占位而不是整表宣称「暂无」。
+func TestAppJSExpiryFrozenAccounts(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; expiry frozen test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function expCSTDate');
+const end = src.indexOf('// 收纳行展开/收起');
+if (start < 0 || end < 0) throw new Error('expiry snapshot helpers not found');
+const ctx = {
+  Number, String, Array, Date, Math, JSON, PK_DAY_MS: 86400000,
+  expBody: { innerHTML: '', querySelector: () => null }, expNote: { textContent: '' },
+  expTotalBody: { innerHTML: '' }, expTotalNote: { textContent: '' },
+  esc: s => String(s), fmtTok: n => String(n),
+  remarkName: (uid, html) => html,
+  remarkText: (uid, name) => name,
+  pkExpiryDateTime: ms => new Date(ms).toISOString(),
+};
+ctx.$ = id => ctx[id];
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + 'const restOpen = Object.create(null);\n' +
+  src.slice(start, end) +
+  '\nthis.renderExpirySnapshot=renderExpirySnapshot;this.applyFrozenToggle=applyFrozenToggle;', ctx);
+const day = n => {
+  const d = new Date(Date.now() + n * 86400000);
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(d);
+  const p = t => (parts.find(x => x.type === t) || {}).value;
+  return p('year') + '-' + p('month') + '-' + p('day');
+};
+ctx.renderExpirySnapshot({
+  balance_refresh_sec: 300,
+  accounts: [
+    { uid: 'u1', nickname: 'U1', credits_expiry_buckets: [{ date: day(2), remain: 100 }] },
+    { uid: 'd1', nickname: 'D1', disabled: true, credits_expiry_buckets: [{ date: day(1), remain: 500 }] },
+    { uid: 'p1', nickname: 'P1', paused: true, credits_expiry_buckets: [{ date: day(1), remain: 300 }] },
+  ],
+});
+const html = ctx.expBody.innerHTML;
+const tot = ctx.expTotalBody.innerHTML;
+// 下面还要渲「只有冻结号」的快照，两个 note 先取。
+const note = ctx.expNote.textContent, totNote = ctx.expTotalNote.textContent;
+// 只有冻结号时：可用组要给占位，冻结组仍完整展示。
+ctx.renderExpirySnapshot({ accounts: [
+  { uid: 'd2', nickname: 'D2', disabled: true,
+    credits_expiry_buckets: [{ date: day(1), remain: 10 }] },
+] });
+const onlyFrozen = ctx.expBody.innerHTML;
+// 分组收起/展开是独立状态：直接驱动 applyFrozenToggle 检查行、aria 与文案。
+const mkRow = () => ({ hidden: false });
+const rowsF = [mkRow(), mkRow()];
+const lb = { textContent: '' };
+const btn = {
+  dataset: { expFrozen: '2' }, attrs: {},
+  setAttribute(k, v) { this.attrs[k] = v; },
+  getAttribute(k) { return this.attrs[k]; },
+  querySelector: sel => (sel === '[data-exp-frozen-lb]' ? lb : null),
+};
+const body = {
+  querySelector: sel => (sel === 'button[data-exp-frozen]' ? btn : null),
+  querySelectorAll: sel => (sel === 'tr[data-exp-row="frozen"]' ? rowsF : []),
+};
+ctx.applyFrozenToggle(body, true);
+const openedOk = !rowsF[0].hidden && !rowsF[1].hidden &&
+  btn.attrs['aria-expanded'] === 'true' &&
+  lb.textContent === '收起 2 个不可消耗账号（已禁用 / 已暂停）';
+ctx.applyFrozenToggle(body, false);
+const closedOk = rowsF[0].hidden && rowsF[1].hidden &&
+  btn.attrs['aria-expanded'] === 'false' &&
+  lb.textContent === '另有 2 个不可消耗账号（已禁用 / 已暂停），展开';
+process.stdout.write(JSON.stringify({
+  group: html.includes('data-exp-frozen="2"'),
+  badges: html.includes('已禁用·不可消耗') && html.includes('已暂停·不可消耗'),
+  frozenHidden: (html.match(/data-exp-row="frozen" hidden/g) || []).length === 2,
+  dash: html.includes('>—<'),
+  usableTotals: tot.includes('>100<') && !tot.includes('500') && !tot.includes('300'),
+  totNote, note,
+  onlyPlaceholder: onlyFrozen.includes('可用账号暂无未来到期批次'),
+  onlyGroup: onlyFrozen.includes('data-exp-frozen="1"'),
+  openedOk, closedOk,
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "expiry-frozen-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("expiry frozen node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"group":true`, `"badges":true`, `"frozenHidden":true`, `"dash":true`,
+		`"usableTotals":true`, `"onlyPlaceholder":true`, `"onlyGroup":true`,
+		`"totNote":"1 个到期日（不含不可消耗账号）"`,
+		`1 个账号有未到期批次`, `2 个不可消耗（禁用/暂停）已单列`,
+		`"openedOk":true`, `"closedOk":true`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expiry frozen 输出缺少 %q: %s", want, got)
 		}
 	}
 }
