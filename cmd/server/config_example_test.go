@@ -34,6 +34,11 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if !c.Features.SanitizeBlacklistFingerprints {
 		t.Error("features.sanitize_blacklist_fingerprints 示例值应为 true")
 	}
+	// features.redact_enabled（issue #378）：默认关闭，示例必须可见（键缺失时无法与零值区分）。
+	if c.Features.RedactEnabled || !strings.Contains(string(raw), `"redact_enabled"`) ||
+		!strings.Contains(string(raw), `"redact_words"`) || !strings.Contains(string(raw), `"redact_allow"`) {
+		t.Error("features.redact_enabled / redact_words / redact_allow 示例应存在且默认关闭")
+	}
 	if c.Pool.ModelFallback == nil {
 		t.Error("pool.model_fallback 示例应存在（空对象即可），否则用户不知道有这张表")
 	}
@@ -59,6 +64,10 @@ func TestConfigExampleIsValid(t *testing.T) {
 	// 示例必须让用户看得到这个开关。
 	if !c.Features.NarrationEnabled {
 		t.Error("features.narration_enabled 示例值应为 true（默认开启）")
+	}
+	// 托管 web_search（issue #396）：默认开，示例里必须看得见这个开关。
+	if !c.Features.HostedWebSearchEnabled {
+		t.Error("features.hosted_web_search_enabled 示例值应为 true（默认开启）")
 	}
 	// 加号绑定号池出口默认开：示例里必须看得见，否则用户不知道登录本身也走代理池。
 	if !c.Features.LoginBindProxy {
