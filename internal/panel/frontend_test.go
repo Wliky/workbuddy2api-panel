@@ -83,18 +83,36 @@ const inert = new Proxy(function () {}, {
   construct() { return inert; },
   has() { return true; },
 });
-const sandbox = new Proxy({
+// 注意：不要给 sandbox 套 'has() { return true; }' 的 Proxy——那会让 V8 把所有未声明的
+// 自由变量当成全局 undefined 吞掉，导致顶层 ReferenceError（例如漏声明 tokenUnitStyle）
+// 在单测里漏网、直到真浏览器打开才整页白屏。
+const sandbox = {
   location: { hash: process.env.SMOKE_HASH || '#taskscenter' },
   history: { replaceState() {} },
-  localStorage: { getItem: () => null, setItem() {} },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
   navigator: { clipboard: { writeText: () => Promise.resolve() } },
   document: { querySelectorAll: () => [], querySelector: () => inert, getElementById: () => inert, addEventListener() {}, documentElement: inert, head: inert, body: inert, createElement: () => inert, cookie: '' },
   fetch: () => new Promise(() => {}),
   addEventListener() {}, removeEventListener() {},
   matchMedia: () => ({ matches: false, addEventListener() {} }),
+  requestAnimationFrame: () => 0, cancelAnimationFrame() {},
+  ResizeObserver: function () { return inert; },
+  MutationObserver: function () { return inert; },
+  IntersectionObserver: function () { return inert; },
+  AbortController: function () { return inert; },
+  FormData: function () { return inert; },
+  Blob: function () { return inert; },
+  FileReader: function () { return inert; },
+  HTMLElement: function () {},
+  Event: function () {},
+  CustomEvent: function () {},
+  alert() {}, confirm: () => false, prompt: () => null, open() {},
+  getComputedStyle: () => inert,
+  performance: { now: () => 0 },
+  crypto: { randomUUID: () => '0' },
   setInterval, clearInterval, setTimeout, clearTimeout,
   console, JSON, Math, Date, Number, String, Boolean, Object, Array, Promise, Map, Set, WeakMap, RegExp, Error, TypeError, isNaN, parseInt, parseFloat, encodeURIComponent, decodeURIComponent, URL, Symbol, Proxy, Reflect,
-}, { get(t, k) { return t[k]; }, has() { return true; } });
+};
 sandbox.window = sandbox; sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 try {
@@ -245,6 +263,7 @@ const ctx = {
   renderQueue: (groups, progress, title, desc) => calls.push({ groups, title, desc }),
   $: () => ({ textContent: '', hidden: false, style: {}, querySelector: () => ({ textContent: '' }), addEventListener() {} }),
   esc: s => String(s == null ? '' : s),
+  inFlightCell: s => '<td>' + (s.in_flight || 0) + '</td>',
   ago: () => '刚刚',
   qrowHTML: () => '',
 };
@@ -1418,6 +1437,8 @@ const stubs = {
   formatTokenCount: () => '0', formatLatency: () => '-', formatRate: () => '-',
   accountProxyHTML: () => '',
   $: el,
+  wCell: () => '<td></td>',
+  inFlightCell: s => '<td>' + (s.in_flight || 0) + '</td>',
   setHTML: (node, html) => { node.innerHTML = html; },
 };
 vm.createContext(stubs);
@@ -1733,6 +1754,9 @@ func TestUsageChartSingleLegend(t *testing.T) {
 //
 // 同时钉住反面：其余文本字段空串仍然不下发。这条同样重要——若哪天为了修上面那个
 // 问题改成"所有空串都发"，表单里任何一个没填的框都会变成"请清空"，静默抹掉配置。
+//
+// update_proxy / update_mirror 在覆盖型名单里（issue #399：清空更新代理/镜像前缀
+// 保存后旧值仍在，因为空串被丢弃没下发；后端把空串当"直连/不设代理"）。
 func TestAppJSCollectConfigClearable(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -1751,6 +1775,8 @@ const cfgForm = { elements: {
   user_agent: mk(''),
   prompt_file: mk(''),
   checkin_hours: mk(''),
+  update_proxy: mk(''),
+  update_mirror: mk(''),
 }};
 const ctx = {
   Date, Number, String, Math, Map, Array, Object, isNaN, URLSearchParams, Set,
@@ -1766,6 +1792,8 @@ process.stdout.write(JSON.stringify([
   has(out.prompt, 'file'), (out.prompt || {}).file,
   has(out, 'listen'),
   has(out.schedule, 'checkin_hours'),
+  has(out.update, 'proxy'), (out.update || {}).proxy,
+  has(out.update, 'mirror'), (out.update || {}).mirror,
   out.api_key
 ]));`
 	f, err := os.CreateTemp(t.TempDir(), "cfgc-*.cjs")
@@ -1780,8 +1808,8 @@ process.stdout.write(JSON.stringify([
 	if err != nil {
 		t.Fatalf("collectConfig node test failed: %v\n%s", err, out)
 	}
-	// [user_agent 已发, 其值, prompt.file 已发, 其值, listen 未发, checkin_hours 未发, api_key]
-	const want = `[true,"",true,"",false,false,"secret"]`
+	// [user_agent 已发, 其值, prompt.file 已发, 其值, listen 未发, checkin_hours 未发, update.proxy 已发, "", update.mirror 已发, "", api_key]
+	const want = `[true,"",true,"",false,false,true,"",true,"","secret"]`
 	if strings.TrimSpace(string(out)) != want {
 		t.Fatalf("collectConfig=%s want %s", strings.TrimSpace(string(out)), want)
 	}
@@ -3439,6 +3467,106 @@ process.stdout.write(JSON.stringify(out));`
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("theme 输出缺少 %q: %s", want, got)
+		}
+	}
+}
+
+// 回归验证：补回 btnTokenUnit 后，app.js 顶层加载不得因缺少 tokenUnitStyle 抛 ReferenceError，
+// 且切换到中文单位制时 zhTokenUnits 必须已声明并正常格式化（账号表 formatTokenCount 与用量页 fmtTok 一致）。
+func TestAppJSTokenUnitToggle(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; token unit toggle test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+function run(initUnit) {
+  const store = initUnit ? { 'wb2api.tokenUnit': initUnit } : {};
+  const listeners = {};
+  const btn = {
+    textContent: '',
+    addEventListener(ev, fn) { listeners[ev] = fn; },
+  };
+  const inert = new Proxy(function () {}, {
+    get(t, k) { if (k === Symbol.toPrimitive) return () => ''; return inert; },
+    set() { return true; },
+    apply() { return inert; },
+    construct() { return inert; },
+    has() { return true; },
+  });
+  const ctx = {
+    location: { hash: '#accounts' },
+    history: { replaceState() {} },
+    localStorage: {
+      getItem: k => (k in store ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: k => { delete store[k]; },
+    },
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    document: {
+      querySelectorAll: () => [],
+      querySelector: () => inert,
+      getElementById: id => (id === 'btnTokenUnit' ? btn : inert),
+      addEventListener() {},
+      documentElement: inert, head: inert, body: inert,
+      createElement: () => inert, cookie: '',
+    },
+    fetch: () => new Promise(() => {}),
+    addEventListener() {}, removeEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    setInterval: () => 0, clearInterval() {}, setTimeout: () => 0, clearTimeout() {},
+    console, JSON, Math, Date, Number, String, Boolean, Object, Array, Promise, Map, Set, WeakMap, RegExp, Error, TypeError, isNaN, parseInt, parseFloat, encodeURIComponent, decodeURIComponent, URL, Symbol, Proxy, Reflect,
+  };
+  ctx.window = ctx; ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(src + "\nthis.__api = { formatTokenCount, fmtTok, toggleTokenUnit, getStyle: () => tokenUnitStyle };", ctx, { filename: 'app.js' });
+  return { btn, listeners, store, api: ctx.__api };
+}
+
+const a = run(null);
+const out = {
+  initLabel: a.btn.textContent,
+  enFmt: a.api.formatTokenCount(187100000),
+  enUsage: a.api.fmtTok(187100000),
+};
+a.listeners.click();
+out.zhLabel = a.btn.textContent;
+out.zhStore = a.store['wb2api.tokenUnit'];
+out.zhFmt = a.api.formatTokenCount(187100000);
+out.zhUsage = a.api.fmtTok(187100000);
+out.zhSmall = a.api.formatTokenCount(5000);
+const b = run('zh');
+out.restoredLabel = b.btn.textContent;
+out.restoredFmt = b.api.formatTokenCount(125000);
+process.stdout.write(JSON.stringify(out));`
+	f, err := os.CreateTemp(t.TempDir(), "token-unit-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("token unit toggle test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"initLabel":"单位：英文"`,
+		`"enFmt":"187.1m"`,
+		`"enUsage":"187.10M"`,
+		`"zhLabel":"单位：中文"`,
+		`"zhStore":"zh"`,
+		`"zhFmt":"1.9亿"`,
+		`"zhUsage":"1.87亿"`,
+		`"zhSmall":"5000"`,
+		`"restoredLabel":"单位：中文"`,
+		`"restoredFmt":"12.5万"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("token unit 输出缺少 %q: %s", want, got)
 		}
 	}
 }
