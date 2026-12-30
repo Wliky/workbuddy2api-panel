@@ -188,11 +188,15 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 		p.cfg.Pool.Revive(ia.uid)
 		// 标签只从备份写回、且仅在备份带了标签时：同 uid 覆盖时 upsertLocked 只换
 		// 凭证、保留 entry，本地备注/分组原样在；备份里没标签就绝不能把本地清空。
+		// 备注再加一道：已有本地备注时不被备份里的旧值覆盖（重新导入老备份最常见，
+		// 本地才是在用面板里改过的那份）；本地为空才采用备份值（issue #437）。
 		if ia.group != "" {
 			p.cfg.Pool.SetGroup(ia.uid, ia.group)
 		}
 		if ia.remark != "" {
-			p.cfg.Pool.SetRemark(ia.uid, ia.remark)
+			if st, ok := p.cfg.Pool.Status(ia.uid); !ok || st.Remark == "" {
+				p.cfg.Pool.SetRemark(ia.uid, ia.remark)
+			}
 		}
 		committed = append(committed, ia)
 		imported++
@@ -1440,13 +1444,19 @@ func (p *Panel) transferRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	m.RolledBack = true
 	m.RolledBackAt = cst.Now().Format(time.RFC3339)
-	if body, err := json.MarshalIndent(m, "", "  "); err == nil {
-		if err := safefile.Write(filepath.Join(dir, "manifest.json"), body, 0o600); err != nil {
-			log.Printf("WARN: panel: 回滚 uid 批次 %s 已执行，但标记落盘失败: %v", id, err)
-		}
+	// 标记没写成功时磁盘上仍是「未回滚」：重试会把旧凭据再写回、覆盖期间的新凭据。
+	// 回滚动作本身已完成，所以 ok 仍为 true，但必须把风险带回给调用方。
+	markWarn := ""
+	if body, err := json.MarshalIndent(m, "", "  "); err != nil {
+		markWarn = fmt.Sprintf("已回滚，但回滚标记序列化失败: %v", err)
+	} else if err := safefile.Write(filepath.Join(dir, "manifest.json"), body, 0o600); err != nil {
+		markWarn = fmt.Sprintf("已回滚，但回滚标记落盘失败（重试会覆盖新凭据，请先修好磁盘再动）: %v", err)
+	}
+	if markWarn != "" {
+		log.Printf("WARN: panel: 回滚 uid 批次 %s 已执行，但标记落盘失败: %s", id, markWarn)
 	}
 	log.Printf("panel: transfer rollback backup=%s restored=%d removed=%d", id, restored, removed)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "backup_id": id, "restored": restored, "removed": removed,
+		"ok": true, "backup_id": id, "restored": restored, "removed": removed, "warning": markWarn,
 	})
 }

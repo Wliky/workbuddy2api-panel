@@ -5,6 +5,8 @@ import (
 	"math"
 	"sort"
 	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
 
 // expiringVirtualSlots 快过期账号在新会话候选集中的虚拟实例权重（**未注入窗口时的
@@ -59,6 +61,24 @@ func (p *Pool) AvailableUIDsForRealm(realm string) []string {
 	return uids
 }
 
+// RealmAuths 返回 realm 域前 limit 个可用账号（顺序同 AvailableUIDsForRealm，按 UID 升序）；
+// limit <= 0 表示不限。模型目录探测专用：首号失效（401/过期）时顺延下一个号，
+// 不再吊死在 uids[0] 上（生态同型缺陷 TraeWorkAssistant#297：池里其它号健康、
+// 目录同步却一直 401）。
+func (p *Pool) RealmAuths(realm string, limit int) []*auth.Auth {
+	uids := p.AvailableUIDsForRealm(realm)
+	if limit > 0 && len(uids) > limit {
+		uids = uids[:limit]
+	}
+	out := make([]*auth.Auth, 0, len(uids))
+	for _, uid := range uids {
+		if a := p.AuthByUID(uid); a != nil {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 // WeightedAvailableUIDsForModelRealm 返回带虚拟实例权重的可用账号列表。
 //
 // 普通账号出现 1 次；有效快过期账号出现 expiringVirtualSlots 次。调用方继续按
@@ -86,11 +106,27 @@ func (p *Pool) WeightedAvailableUIDsForModelRealm(model, realm string) []string 
 	}
 	sort.Strings(uids)
 
+	// 第二层（prefer_expiring）：新会话的粘性哈希也吃同一份 max(金额, 时间) 倍率。
+	// 候选集是本模型/realm 的全部可用账号，Rmax 必须在这份候选集内统一取。
+	layer2RMaxValue := 0.0
+	if p.preferExpiring && p.expiringWindow > 0 {
+		entries := make([]*entry, 0, len(uids))
+		for _, uid := range uids {
+			entries = append(entries, p.byUID[uid])
+		}
+		layer2RMaxValue = layer2RMaxOf(entries, now, p.expiringWindow)
+	}
 	out := make([]string, 0, len(uids))
 	for _, uid := range uids {
 		slots := 1
 		if p.preferExpiring {
-			if u := p.expiringUrgency(p.byUID[uid], now); u > 1 {
+			u := 1.0
+			if p.expiringWindow > 0 {
+				u = p.layer2Boost(p.byUID[uid], now, layer2RMaxValue)
+			} else {
+				u = p.expiringUrgency(p.byUID[uid], now)
+			}
+			if u > 1 {
 				slots = int(math.Round(u))
 			}
 		}

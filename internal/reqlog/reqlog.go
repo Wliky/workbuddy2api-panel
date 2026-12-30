@@ -179,6 +179,9 @@ type Recorder struct {
 	durationSum int64
 	recent      []Event
 	archive     *archiveWriter
+	// observer 请求完成事件的同步观察者（可选，如模型缓存时间统计）。
+	// 在 Record 完成记账后、锁外调用；观察者不得阻塞请求路径。
+	observer func(Event)
 }
 
 // New 创建记录器；Dir 为空或 Enabled=false 时只启用内存指标。
@@ -201,6 +204,16 @@ func (r *Recorder) Begin() {
 	}
 	r.mu.Lock()
 	r.inFlight++
+	r.mu.Unlock()
+}
+
+// SetObserver 设置请求完成事件的同步观察者（nil 清除）。可在运行期热替换。
+func (r *Recorder) SetObserver(fn func(Event)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.observer = fn
 	r.mu.Unlock()
 }
 
@@ -235,7 +248,11 @@ func (r *Recorder) Record(e Event) {
 	if len(r.recent) > recentLimit {
 		r.recent = r.recent[:recentLimit]
 	}
+	obs := r.observer
 	r.mu.Unlock()
+	if obs != nil {
+		obs(e)
+	}
 	if r.archive != nil {
 		r.archive.enqueue(e)
 	}
@@ -947,6 +964,13 @@ func (w *archiveWriter) read(limit int, filter Filter) ([]Event, error) {
 		}
 		rows, skipped, err := readFile(file.path, filter)
 		if err != nil {
+			// 列举之后文件消失是正常并发，不是故障：保留期/体积上限的 prune、按天轮转
+			// 都会删改 requests-*.jsonl（生产实案 2026-12-08：panel 读归档恰好撞上
+			// prune 删掉 requests-2026-12-08.4.jsonl，整页 500「no such file or
+			// directory」）。少一个分片只损失那一段旧事件，把整页打成 500 是更糟的选择。
+			if os.IsNotExist(err) {
+				continue
+			}
 			return out, err
 		}
 		out = append(out, rows...)

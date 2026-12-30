@@ -67,9 +67,12 @@ type Config struct {
 	// 那份，否则会出现「面板显示超额、请求照样放行」。
 	ModelLimits *ratelimit.Tracker
 
-	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 /panel/ 前缀下，
-	// 面板自带 Bearer 鉴权（同一 api_key）与内嵌静态资源，主路由只做转发。
+	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 PanelPath 前缀下（缺省
+	// /panel/），面板自带 Bearer 鉴权（同一 api_key）与内嵌静态资源，主路由只做转发。
 	Panel http.Handler
+	// PanelPath 面板对外访问路径（config panel.path，如 "/secret-x"）。空 / 非法值
+	// 回落 "/panel"；只影响外层挂载与豁免判定，面板内部路由恒为 /panel/*。
+	PanelPath string
 
 	// PanelRoot fork 自有：为 true 时把根路径（/、/app.js、/api/*）重写到 /panel
 	// 前缀，实现「域名根路径直达面板」。实现见 fork_fixes.go。
@@ -275,6 +278,14 @@ func (h *Handler) softCooldown() time.Duration {
 	return 600 * time.Second
 }
 
+// sessionTTL 返回当前会话粘性的有效期；粘性关闭时返回 0（归因按「无粘性」处理）。
+func (h *Handler) sessionTTL() time.Duration {
+	if h.cfg.Session == nil {
+		return 0
+	}
+	return h.cfg.Session.TTL()
+}
+
 // notFoundCooldown 上游 404 的固定短冷却时长。
 // 与 SoftCooldown 分流的原因：404 是上游**偶发**路径缺失，不是"本账号在限流"，
 // 若共用 soft_rate（600s 起 + 指数升级），一次偶发 404 会把好账号罚 10 分钟并逐次加倍。
@@ -299,6 +310,9 @@ type Handler struct {
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
+	// gw401 并发网关 401 合并（gateway401.go）：同账号并发在途请求同时吃 401 时
+	// 只做一次 refresh 求证、只计一次 session dead（issue #438）。进程内状态。
+	gw401 gateway401Gate
 	// restrict 11140 风控连坐保护（restrict.go）：同一域、同一窗口内多个账号被限制就暂停该域派发。
 	restrict    restrictionGate
 	taskMu      sync.Mutex
@@ -316,6 +330,9 @@ type Handler struct {
 	// GET,DELETE,cancel,input_items）。进程内 TTL 表，重启即丢、不跨副本，语义见
 	// responses.go 末尾 responses_store 段落。
 	respStore *responsesStore
+	// panelBase 面板对外路径前缀（无尾斜杠，cfg.Panel 为 nil 时为空）：外层挂载、
+	// 跨站写闸与 IP 黑名单豁免都按它判。面板内部路由仍是 /panel/*。
+	panelBase string
 }
 
 // NewHandler 构建 handler。
@@ -413,7 +430,13 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /healthz/auth", h.healthzAuth)
 	h.mux.HandleFunc("GET /healthz/proxy", h.healthzProxy)
 	if cfg.Panel != nil {
-		h.mux.Handle("/panel/", cfg.Panel) // /panel → /panel/ 由 ServeMux 自动重定向
+		base, perr := NormalizePanelPath(cfg.PanelPath)
+		if perr != nil {
+			base = "/panel" // 配置层已校验；测试/裸用传了非法值就回落缺省
+		}
+		h.panelBase = base
+		// 自定义路径时面板看到的仍是 /panel/*（内部路由与白名单按它写死）。
+		h.mux.Handle(base+"/", panelAt(base, cfg.Panel))
 	}
 	if cfg.AdminEnabled {
 		h.mux.HandleFunc("POST /admin/tasks/{name}/run",
@@ -453,6 +476,64 @@ func isChatEntry(path string) bool {
 	return false
 }
 
+// reservedPanelRoots 面板 path 不能占用的既有顶层路由首段（占了会被既有路由遮蔽
+// 或反过来遮它）。对照 NewHandler 里注册的全部顶层 pattern。
+var reservedPanelRoots = map[string]bool{
+	"v1": true, "v2": true, "admin": true, "healthz": true, "metrics": true,
+	"status": true, "mcp": true, "messages": true, "codex": true,
+}
+
+// NormalizePanelPath 归一化 panel.path：空 = "/panel"；否则必须以 / 开头、去掉尾
+// 斜杠、每段只允许 [A-Za-z0-9_-]，且首段不能撞既有顶层路由。配置层与挂载点同一口径。
+func NormalizePanelPath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "/panel", nil
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return "", fmt.Errorf("panel.path: %q 不能是根路径", raw)
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("panel.path: %q 必须以 / 开头", raw)
+	}
+	segs := strings.Split(p[1:], "/")
+	for _, seg := range segs {
+		if seg == "" || strings.IndexFunc(seg, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-')
+		}) >= 0 {
+			return "", fmt.Errorf("panel.path: %q 片段 %q 非法（只允许字母、数字、_、-）", raw, seg)
+		}
+	}
+	if reservedPanelRoots[strings.ToLower(segs[0])] {
+		return "", fmt.Errorf("panel.path: %q 与既有路由 /%s 冲突", raw, segs[0])
+	}
+	return p, nil
+}
+
+// panelAt 把面板的外部路径前缀改写成内部的 /panel 前缀：面板 mux、免鉴权白名单
+// 与鉴权都按 /panel 写死，这里一次前缀替换就够了，内部一处不用动。
+func panelAt(base string, panel http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, base+"/") {
+			r = r.Clone(r.Context())
+			r.URL.Path = "/panel" + r.URL.Path[len(base):]
+			r.URL.RawPath = ""
+		}
+		panel.ServeHTTP(w, r)
+	})
+}
+
+// isPanelPath 面板路径（挂在哪就是哪）与内部 /panel/ 一样豁免跨站写闸与 IP 黑名单。
+// 未挂面板时沿用缺省前缀口径（既有测试与裸用场景）。
+func (h *Handler) isPanelPath(p string) bool {
+	base := h.panelBase
+	if base == "" {
+		base = "/panel"
+	}
+	return strings.HasPrefix(p, base+"/")
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// ⚠️ fork 接缝：根路径直达面板的路径重写，全部逻辑在 fork_fixes.go。
 	// 必须放在 CORS / IP 黑名单之前：重写后 /api/* 变成 /panel/api/*，上游的
@@ -464,7 +545,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 流式响应也要让浏览器读得到真实错误。面板 / admin 是管理面、与网关同源，
 	// 刻意不回 CORS——放开等于让同机任意网页借管理员密钥读面板数据、改配置。
 	// 预检不带凭据，直接 204；非本地来源不写头，照常落到下面的路由（浏览器读不到响应）。
-	if p := r.URL.Path; !strings.HasPrefix(p, "/panel/") && !strings.HasPrefix(p, "/admin/") {
+	if p := r.URL.Path; !h.isPanelPath(p) && !strings.HasPrefix(p, "/admin/") {
 		if origin := r.Header.Get("Origin"); origin != "" && applyCORS(w.Header(), origin, strings.TrimSpace(h.loadLive().APIKey) != "") {
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
@@ -474,9 +555,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// 入站 IP 黑名单（issue #244）：整站第一道闸，先于鉴权与请求日志——被拦的扫描
 	// 流量不选号、不写日志（要的就是不再刷屏，记下来正是要被清掉的那种噪音）。
-	// /healthz 与 /panel/ 豁免：坏规则不能让探活失败触发重启，也不能把运维自己关在
+	// /healthz 与面板（无论挂在哪）豁免：坏规则不能让探活失败触发重启，也不能把运维自己关在
 	// 门外（面板是唯一的在线恢复入口）。
-	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/healthz/") && !strings.HasPrefix(p, "/panel/") && h.ipBlocked(r) {
+	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/healthz/") && !h.isPanelPath(p) && h.ipBlocked(r) {
 		writeOpenAIError(w, http.StatusForbidden, "ip_blocked", "client IP is blocked by gateway policy")
 		return
 	}
@@ -659,11 +740,18 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		// quota     = 可用号的总额度。三者分开写，避免读者猜。
 		"credits": func() map[string]any {
 			available, snapshot, quota, byRealm := h.creditsSummary("")
+			// today_used 今日（本地自然日 00:00 起）实测扣费积分合计，来自
+			// usage.Recorder 的逐请求 usage.credit（与 /panel/api/usage 同口径）。
+			// 与余额趋势表的「今日消耗*」不同：后者靠 30 分钟采样净变化估算，只是
+			// 下界；这里是上游末帧 usage.credit 的实测累计（未观测到 credit 的请求不计）。
+			todayUsed, todayByRealm := h.todayCreditsUsed()
 			return map[string]any{
-				"available": available,
-				"snapshot":  snapshot,
-				"quota":     quota,
-				"by_realm":  byRealm,
+				"available":           available,
+				"snapshot":            snapshot,
+				"quota":               quota,
+				"by_realm":            byRealm,
+				"today_used":          todayUsed,
+				"today_used_by_realm": todayByRealm,
 			}
 		}(),
 		"redis_mode": redisMode,
@@ -764,6 +852,25 @@ func (h *Handler) creditsSummary(realm string) (available, snapshot, quota int64
 		agg["quota"] += st.CreditsTotal
 	}
 	return
+}
+
+// todayCreditsUsed 今日（本地自然日 00:00 起）实测扣费积分合计及分域值。
+// 数据源：usage.Recorder 的逐请求 usage.credit 累计（与 /panel/api/usage 同口径）。
+// 与余额趋势表的「今日消耗*」不同：后者靠 30 分钟采样净变化估算，只 是下界；
+// 这里是上游末帧 usage.credit 的实测累计（未 观测到 credit 的请求不计）。
+func (h *Handler) todayCreditsUsed() (float64, map[string]float64) {
+	byRealm := map[string]float64{}
+	if h.cfg.Usage == nil {
+		return 0, byRealm
+	}
+	now := time.Now()
+	y, m, d := now.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	snap := h.cfg.Usage.SnapshotWindow(usage.Window{From: start, To: now}, nil, nil)
+	for _, row := range snap.ByRealm {
+		byRealm[row.Key] = row.Credits
+	}
+	return snap.Totals.Credits, byRealm
 }
 
 // dynamicModelsCache 动态模型缓存。
@@ -1204,22 +1311,25 @@ func (h *Handler) paidVariantEntries() []map[string]any {
 }
 
 // fetchGlobalModels 返回 global 模型名单（纯动态探测结果）及被探测账号。
-// 缓存/失败回落封在 upstream.FetchGlobalModels（内部 1h + 5min 负缓存）。
+// 缓存/失败回落/多号顺延封在 upstream.FetchGlobalModelsAny（内部 1h + 5min 负缓存，
+// 首号失败顺延下一个号，最多 upstream.CatalogProbeAccounts 个）。
 // 本方法只负责"何时探测"：池中无 global 账号 → 空名单 + nil 账号（零上游调用）。
 // 返回的 acct 供调用方在同一账号上取富 ModelInfo（FetchGlobalModelInfos 与
 // FetchGlobalModels 共享缓存，不会触发第二次上游探测）。
 // GlobalEnabled=false 时 modelList 已不进入本分支（逃生门在调用方 gate）。
 func (h *Handler) fetchGlobalModels() ([]string, *auth.Auth) {
-	acct := h.cfg.Pool.PickExcludingForRealm(nil, "", "global")
-	if acct == nil {
+	accts := h.cfg.Pool.RealmAuths("global", upstream.CatalogProbeAccounts)
+	if len(accts) == 0 {
 		return nil, nil
 	}
-	return h.cfg.Upstream.FetchGlobalModels(acct), acct
+	names, used := h.cfg.Upstream.FetchGlobalModelsAny(accts)
+	return names, used
 }
 
-// fetchDynamicModels 从第一个可用 CN 账号拉模型列表（含 contextWindow/maxTokens），
-// 缓存 10min。
-// 选号与 /panel/api/models 完全同口径（AvailableUIDsForRealm("cn") 首个 + AuthByUID），
+// fetchDynamicModels 从可用 CN 账号拉模型列表（含 contextWindow/maxTokens），
+// 缓存 10min。首号探测失败顺延下一个号（最多 upstream.CatalogProbeAccounts 个），
+// 全失败才进负缓存。
+// 选号与 /panel/api/models 完全同口径（AvailableUIDsForRealm("cn") 顺延 + AuthByUID），
 // 而非 Pool.Pick()：Pick 无 realm 过滤，混合池里可能选中 global 号去打 CN 端点，
 // 表现为偶发失败/面板与 /v1/models 两套目录（PR #38 报告并给出的选号修复）。
 // 缓存 + 5min 负缓存按既有语义**保留**（#38 原案整体删除缓存被拒）：公开端点逐请求
@@ -1241,15 +1351,11 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	}
 	dynamicModelsCache.RUnlock()
 
-	uids := h.cfg.Pool.AvailableUIDsForRealm("cn")
-	if len(uids) == 0 {
+	accts := h.cfg.Pool.RealmAuths("cn", upstream.CatalogProbeAccounts)
+	if len(accts) == 0 {
 		return nil
 	}
-	acct := h.cfg.Pool.AuthByUID(uids[0])
-	if acct == nil {
-		return nil
-	}
-	infos, err := h.cfg.Upstream.FetchModels(acct)
+	infos, _, err := h.cfg.Upstream.FetchModelsFirstOK(accts)
 	if err != nil || len(infos) == 0 {
 		// 拉取失败只进负缓存（5min lastFail），不 NoteError：NoteError 喂的是 chat
 		// 熔断器，models 端点偶发 5xx 跨界惩罚 chat 通道健康的账号；
@@ -1800,17 +1906,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyModel = "global:" + bareModel
 	}
 	stickyUID := ""
-	// 今日到期积分优先清仓（硬路由）开启期间绕过会话粘性：请求每次按池内今日到期
-	// 顺序重新选号（含切号导致的前缀缓存失效），不再把会话钉在旧绑定号上。
-	// 关闭后粘性自动恢复；已存在的绑定保留到 TTL 过期。
-	followExpiringToday := h.cfg.Pool.ExpiringTodayFirst()
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !followExpiringToday {
+	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：
+	//   - bypass=true 且存在硬路由候选：所有请求（含已绑定会话）都绕过粘性；
+	//   - bypass=false 且存在硬路由候选：只有**没有绑定记录的新会话**绕过粘性，
+	//     旧会话继续走原绑定号（保护前缀缓存）；
+	//   - 无硬路由候选：粘性正常解析/生效。
+	// 请求成功仍照常 Bind（粘性跟随最终成功号）。
+	hasExpiringFirst := h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+	bypassExpiringSticky := hasExpiringFirst && h.cfg.Pool.ExpiringFirstBypassSticky()
+	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !bypassExpiringSticky {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
 		// 可用性口径判绑定，别名名不在任何账本里。
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModel); ok {
-			stickyUID = uid
+		// bypass=false + 硬路由存在：没有 binding 的新会话不在这里分配，留给 pickCost
+		// 第一层硬路由选锁定的目标；已有 binding 的旧会话照常解析/保留粘性。
+		if !hasExpiringFirst || h.cfg.Session.HasBindingForModel(bindKey, stickyModel) {
+			if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModel); ok {
+				stickyUID = uid
+			}
 		}
 	}
 	// 降级换模型后按新模型重解析粘性（issue #407）：全池原模型 6004 时上面的
@@ -1827,11 +1941,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return m
 	}
 	resolveSticky := func() {
-		if !stickAllowed || h.cfg.Session == nil || bindKey == "" || followExpiringToday {
+		if !stickAllowed || h.cfg.Session == nil || bindKey == "" {
 			return
 		}
 		stickyUID = ""
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModelFor(curModel)); ok {
+		// 降级换模型后按新模型判断硬路由候选：bypass=true 且有候选时仍走硬路由；
+		// bypass=false 时只有没有 binding 的新会话留给硬路由，旧会话照常解析粘性（#407）。
+		hasExpiring := h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+		if hasExpiring && h.cfg.Pool.ExpiringFirstBypassSticky() {
+			return
+		}
+		sm := stickyModelFor(curModel)
+		if hasExpiring && !h.cfg.Session.HasBindingForModel(bindKey, sm) {
+			return
+		}
+		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, sm); ok {
 			stickyUID = uid
 		}
 	}
@@ -2842,9 +2966,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		h.cfg.Pool.BlockModelClear(acct.UID, curModel)
 		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-		// 今日到期硬路由开启期间不写绑定（下次请求仍按池内今日到期顺序选号）。
-		if stickAllowed && bindKey != "" && h.cfg.Session != nil && !followExpiringToday {
-			h.cfg.Session.Bind(bindKey, acct.UID)
+		// 到期硬路由绕过粘性解析期间也照常记录（不影响硬路由选号；窗口桶烧完后粘性可
+		// 直接接回最近成功的暖号，且面板「粘性会话」计数反映真实绑定）。
+		if stickAllowed && bindKey != "" && h.cfg.Session != nil {
+			// 按模型绑定：entry 记录本会话最近成功的模型，过期判定用该模型的粘性 TTL。
+			h.cfg.Session.BindForModel(bindKey, acct.UID, stickyModelFor(curModel))
 		}
 		if peek.Stream && !h.cfg.PseudoStream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
@@ -2957,6 +3083,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 状态码仍是 200（客户端可见语义不动），但记账不能再记 success，否则这块
 			// 发生率在面板里永远是 0。
 			_, hasUsage := stats.Tokens()
+			incompleteTools := stats.IncompleteToolCalls()
 			switch {
 			case upstream.IsEmptyStreamError(sErr):
 				// 上游 200 但空流（0 有效帧）：只有「注释/心跳行已先写出、响应头已提交」
@@ -3021,6 +3148,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeInterrupted
 				log.Printf("WARN: [server] stream acct=%s model=%s: 工具调用流在末帧 usage 前结束（finish=%q，客户端拿到的参数可能半截）",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, stats.FinishReason())
+			case len(incompleteTools) > 0:
+				// 与上一条同类，但末帧 usage 齐全（或客户端没要 usage）：只看参数本身。
+				// 上游把 tool_call 参数剪在半截，客户端拿着解析不了的 JSON 只能弃跑
+				// 这一回合（Hermes 侧报「只有思考没有正文」）。字节与状态码不动，只记账。
+				st.outcome = reqlog.OutcomeInterrupted
+				log.Printf("WARN: [server] stream acct=%s model=%s: 工具调用参数不完整（finish=%q 调用=%s，客户端拿到的 JSON 解析不了，回合未执行）",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, stats.FinishReason(), strings.Join(incompleteTools, ","))
 			default:
 				st.outcome = reqlog.OutcomeSuccess
 			}
@@ -3121,7 +3255,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 记在它名下，否则兜底模型的单价记到原模型上，选号会按错的单价挑号。
 			served := attemptModel(curModel, bareModel, peek.Model)
 			if st.hasCache {
-				cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss))
+				cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss),
+					acct.UID, logfmt.Label(acct.UID, acct.Nickname), bindKey, h.sessionTTL())
 			}
 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
 			// 供下次选号把免费/便宜的号排在前面。
@@ -3386,6 +3521,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		st.status = http.StatusOK
 		st.outcome = reqlog.OutcomeSuccess
+		// 非流式（含伪流式聚合）同样要认异常终态：上游在聚合体里用 abort/error 收尾，
+		// 此前这里无条件记 success（面板查不到失败请求，issue #432）。
+		st.finishReason = responseFinishReason(resp)
+		if abnormalFinishReason(st.finishReason) {
+			if r.Context().Err() != nil {
+				st.outcome = reqlog.OutcomeInterrupted
+			} else {
+				st.outcome = reqlog.OutcomeStreamError
+			}
+		}
 		st.toks = completionTokens(resp)
 		if ud.HasCacheTokens {
 			st.cacheHit, st.cacheMiss, st.hasCache = int(ud.CacheHitTokens), int(ud.CacheMissTokens), true
@@ -3394,7 +3539,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// recordAttempt 按本次观测填入）。
 		served := attemptModel(curModel, bareModel, peek.Model)
 		if st.hasCache {
-			cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss))
+			cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss),
+				acct.UID, logfmt.Label(acct.UID, acct.Nickname), bindKey, h.sessionTTL())
 		}
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if hasCredit {
@@ -3820,6 +3966,12 @@ func modelQuotaCode(reason string) int {
 // 首帧与末帧几乎同时到）时，total−ttfb 只剩几毫秒，拿它当分母会把几百 token 除成
 // 上万 tok/s 的幻数。这种形态下「生成时长」根本不可测，诚实的分母只有端到端。
 //
+// minGenWindow 只拦住「毫秒级」的那个极端；窗口落在 200ms～几百 ms 的「长 TTFB +
+// 一次回吐」仍会除出幻数（issue #445 实测：TTFB 34.005s、总 34.256s、1554 token →
+// 6191 tok/s，把只有 10 条样本的小时均值拉到 857.5 tok/s）。因此再叠一道可信度守卫：
+// 折算速率高过 maxPlausibleTPS、或 TTFB 超过生成窗口的 maxTTFBGenRatio 倍，都视为
+// 生成窗口不可测，同样退回端到端（与上面同一兜底语义：保留样本、不改 vn 计数）。
+//
 // 用量账本（handler）与控制台流水行（logging.go）都走这一个函数：两处各算一遍时
 // 口径漂移过一次（流水行漏扣 TTFB、与面板数字对不上），共用是防再次分叉的唯一办法。
 func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64, bool) {
@@ -3828,7 +3980,11 @@ func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64
 	}
 	gen := total
 	if g := total - ttfb; g >= minGenWindow {
-		gen = g
+		rate := float64(completionTokens) / g.Seconds()
+		// 可信度守卫（issue #445）：速率或 TTFB/生成窗口比超出合理范围 → 窗口不可测。
+		if ttfb <= maxTTFBGenRatio*g && rate <= maxPlausibleTPS {
+			gen = g
+		}
 	}
 	return float64(completionTokens) / gen.Seconds(), true
 }
@@ -3838,6 +3994,20 @@ func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64
 // 末帧通常铺满剩余窗口，200ms 远低于正常生成时长，不影响真实快速输出（缓存命中后的
 // 爆发）被如实报告。
 const minGenWindow = 200 * time.Millisecond
+
+// 生成窗口可信度上限（issue #445）。
+//
+// maxPlausibleTPS：单次响应能报出的合理速率上限（tok/s）。实测正常样本峰顶约
+// 500 tok/s（12-26 18:39，4503ms 生成 2268 token）；攒批回吐的伪速率都在 850+，
+// 600 给真实提速留了余量，又能兜住「TTFB 不算太离谱、但窗口仍太短」的样本。
+//
+// maxTTFBGenRatio：TTFB 超过生成窗口的这个倍数时，说明首帧等了太久、剩下那截
+// 窗口不代表真实生成段（攒批样本多为 10~200 倍）。20 倍以内不动——短回答
+// （如 10 token / TTFB 4.8s / 窗口 372ms，比值 12.9）应保留原读数。
+const (
+	maxPlausibleTPS = 600.0
+	maxTTFBGenRatio = 20
+)
 
 // promptTooLongMessage 11115 透传 message：上游 body 原文（含真实 token 数/
 // 上限值/requestId，客户端自行排查）；空 body 兜底为可读分类短文案（不编造原文）。
@@ -4102,6 +4272,11 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		//     一次就禁会在上游抖一下时把整池打光（这个坑本项目踩过一次）。死号在阈值
 		//     内仍会被选中重试，但最多 3 次即出池，不再每请求刷 401。
 		if uerr != nil && upstream.IsGatewayUnauthorized(uerr.Status, body) {
+			// 并发在途的多个请求会同时吃到同一个 401（#438）：窗口内只让一个进入
+			// refresh 求证与计数，其余按同一次事件跳过，避免瞬间打满 3 次阈值。
+			if !h.gw401.claim(uid, time.Now()) {
+				return
+			}
 			// 先 refresh 求证再计死：网关 401 有两种成因，响应体完全一样（APISIX/
 			// openresty 的 HTML 页，无业务信封），单看 401 分不出来——
 			//   a) token 真失效 → refresh 被拒 → 该计死；
@@ -4570,4 +4745,16 @@ func abnormalFinishReason(s string) bool {
 		return true
 	}
 	return false
+}
+
+// responseFinishReason 取非流式聚合响应第一个 choice 的 finish_reason（空 = 没给）。
+func responseFinishReason(resp map[string]any) string {
+	choices, _ := resp["choices"].([]any)
+	for _, ci := range choices {
+		c, _ := ci.(map[string]any)
+		if fr, _ := c["finish_reason"].(string); strings.TrimSpace(fr) != "" {
+			return strings.TrimSpace(fr)
+		}
+	}
+	return ""
 }

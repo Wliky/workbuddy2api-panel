@@ -39,11 +39,12 @@ import (
 //	/admin/*           管理任务触发（admin.enabled 时才挂）
 //	/mcp               MCP 端点（GET+POST，2026-11 上游新增，同样没有 /v1 前缀）
 var gatewayPaths = map[string]bool{
-	"/healthz":  true,
-	"/status":   true,
-	"/messages": true,
-	"/metrics":  true,
-	"/mcp":      true,
+	"/healthz":      true,
+	"/status":       true,
+	"/messages":     true,
+	"/metrics":      true,
+	"/mcp":          true,
+	"/codex/models": true, // 2026-12 上游新增（issue #406），无 /v1 前缀
 }
 
 // gatewayPrefixes 前缀族：/v1/*（chat/responses/messages/models/images/videos/search/fetch/embeddings 等）、

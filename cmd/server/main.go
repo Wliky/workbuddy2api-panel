@@ -28,6 +28,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/alert"
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/balance"
+	"github.com/misakano7545/workbuddy2api-panel/internal/cachestat"
 	"github.com/misakano7545/workbuddy2api-panel/internal/credithist"
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/panel"
@@ -50,32 +51,6 @@ import (
 // 本地构建保持 dev。发布构建由 CI 用 -X 注入上海时间（2026.9.26.711），不跟上游 1.x。
 var appVersion = "dev"
 var appRepository = "misakano7545/workbuddy2api-panel"
-
-// insecureKeyWarning 空 api_key = 完全不鉴权（httpauth.VerifyBearer 对空 key 恒放
-// 行），样例占位符 test_key = 人尽皆知的弱密钥；叠加非回环监听（显式配成
-// "0.0.0.0:7863" 或 ":7863"）等于把网关与面板 API 暴露给整个内网/公网。返回非空告警文本供启动日志
-// 打印，安全状态返回空串。首启自动生成的随机 key 不会命中——这是给「照抄样例 /
-// 显式清空」的最后提醒，不阻塞启动。
-func insecureKeyWarning(listen, apiKey string) string {
-	if apiKey != "" && apiKey != "test_key" {
-		return ""
-	}
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil {
-		host = listen // 非 host:port 形态：按具名地址保守处理（继续告警）
-	}
-	switch {
-	case host == "", host == "0.0.0.0", host == "::":
-		// 空 host = 所有网卡，维持告警
-	case host == "127.0.0.1", host == "::1", strings.EqualFold(host, "localhost"):
-		return "" // 只听回环：暴露面有限，不打扰
-	}
-	what := "为空（网关与面板完全不鉴权）"
-	if apiKey != "" {
-		what = "为样例占位符 test_key"
-	}
-	return fmt.Sprintf("api_key %s，且监听 %s 非回环地址——对外无有效鉴权，请尽快修改配置里的 api_key", what, listen)
-}
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -185,7 +160,8 @@ func main() {
 	p.SetReserveCreditsByRealm(cfg.Pool.ReserveCreditsByRealm)
 	p.SetReserveCreditsByUID(cfg.Pool.ReserveCreditsByUID) // 账号级覆盖（#68）：空表 = 不启用
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring, cfg.ExpiringSoonDur)
-	p.SetExpiringTodayFirst(cfg.Pool.ExpiringTodayFirst)
+	p.SetExpiringFirst(cfg.Pool.ExpiringTodayFirst, cfg.Pool.ExpiringFirstDays)
+	p.SetExpiringFirstPolicy(cfg.Pool.ExpiringFirstMinTotal, cfg.Pool.ExpiringFirstBypassSticky)
 	p.SetAccountPriority(cfg.Pool.AccountPriority) // 账号优先级/占比（issue #62）：空表 = 不启用
 	p.SetAccountShare(cfg.Pool.AccountShare)
 	// 选号策略（pool.selection_strategy）：weighted 缺省 / round_robin / sequential。
@@ -328,9 +304,11 @@ func main() {
 	up.UserAgent = cfg.Upstream.UserAgent
 	up.ClientVersion = cfg.Upstream.ClientVersion
 	up.CliVersion = cfg.Upstream.CliVersion
+	up.ClientPlatform = cfg.Upstream.ClientPlatform
 	up.ClientName = cfg.Upstream.ClientName
-	up.DeviceToken = cfg.Upstream.DeviceToken
-	up.DeviceTokenFile = cfg.Upstream.DeviceTokenFile
+	up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
+	up.SetDeviceTokenMaxLen(cfg.Upstream.DeviceTokenMaxLen)
+	up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
 	up.DumpDir = cfg.Upstream.DumpDir
 	up.DumpRequestMax = cfg.Upstream.DumpMaxBytes
 	up.PassthroughIP = cfg.Upstream.PassthroughIP
@@ -508,6 +486,8 @@ func main() {
 		MergeAliasesInUsage: cfg.Models.MergeAliasesInUsage,
 		// 入站 IP 黑名单（security.ip_blacklist，issue #244）：命中即在入口 403。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(cfg.Security.IPBlacklist),
+		// 会话粘性按模型自动调参（config session_sticky 节）。
+		SessionTuning: sessionTuningOf(cfg),
 		// 模型降级路由表（pool.model_fallback）：6004 限流时同账号改用等价模型。
 		ModelFallback: cfg.Pool.ModelFallback,
 		// 思考档位策略镜像：面板「模型与档位」页的「网关档位」列据此显示当前生效值。
@@ -565,6 +545,33 @@ func main() {
 		log.Printf("[reqlog] 请求指标已启用；JSONL 归档已关闭")
 	}
 
+	// 模型缓存时间统计：从实时请求事件推断每个模型的前缀缓存存活时长，给出会话
+	// 粘性 TTL 建议值；smart_ttl 开启时自动应用（按间隔与变化阈值节流）。
+	cacheStats := cachestat.New(cachestat.Config{
+		Path: stateSibling(cfg.StateFile, "cache-stats.json"),
+		Settings: func() cachestat.Settings {
+			st := live.Load().SessionTuning
+			return cachestat.Settings{
+				SmartTTL:               st.SmartTTL,
+				GlobalTTL:              st.GlobalTTL,
+				ModelTTL:               st.ModelTTL,
+				AutoInterval:           st.AutoInterval,
+				EvalInterval:           st.EvalInterval,
+				SampleWindow:           st.SampleWindow,
+				MinSamples:             st.MinSamples,
+				ChangeThresholdPercent: st.ChangeThresholdPercent,
+			}
+		},
+	})
+	requestLog.SetObserver(cacheStats.Observe)
+	if sessRouter != nil {
+		sessRouter.SetTTLFor(cacheStats.TTLFor)
+	}
+	cacheStats.Start()
+	defer cacheStats.Stop()
+	log.Printf("[cachestat] 模型缓存时间统计已启用: %s（智能设定会话粘性=%v）",
+		stateSibling(cfg.StateFile, "cache-stats.json"), cfg.SessionSticky.SmartTTL)
+
 	var gw *server.Handler
 	// configSaveMu 串行化面板配置保存（并发两次保存会在读-改-写文件与热应用之间互踩）。
 	var configSaveMu sync.Mutex
@@ -613,7 +620,9 @@ func main() {
 		APIKey:           cfg.APIKey,
 		RedisMode:        redisMode,
 		StickyCount:      sessCount,
-		RescueToday:      server.RescueToday,
+		// 模型缓存时间统计快照（面板「配置」页展示）。
+		CacheStats:  func() any { return cacheStats.Snapshot() },
+		RescueToday: server.RescueToday,
 		// 一键解除 11140 连坐暂停（gate 在 gateway Handler 里，面板只拿闭包）。
 		ReleaseRestriction: func() map[string]string {
 			if gw == nil {
@@ -627,8 +636,10 @@ func main() {
 		Live:            live,
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
-		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
-		ConfigPath: *cfgPath,
+		ProbeFile: stateSibling(cfg.StateFile, "output_probes.json"),
+		// 错误汇总「确认」状态（服务端持久化，跨浏览器一致）。
+		ErrorAckFile: stateSibling(cfg.StateFile, "panel-error-acks.json"),
+		ConfigPath:   *cfgPath,
 		LoadConfig: func() (any, error) {
 			return Load(*cfgPath)
 		},
@@ -706,6 +717,7 @@ func main() {
 		Panel:             pn,
 		// fork 自有：根路径直达面板（server.panel_root=true 时 / → 面板首页）。
 		PanelRoot:  cfg.Server.PanelRoot,
+		PanelPath:  cfg.Panel.Path,
 		Live:       live,
 		Usage:      rec,
 		RequestLog: requestLog,
@@ -760,6 +772,8 @@ func main() {
 	// 模型限流映射 tracker 的后台刷新（重算额度快照、落盘策略）挂在服务生命周期上：
 	// ctx 一取消就停，不留孤儿 goroutine。
 	modelLimits.Start(ctx)
+	// 内置设备令牌供给器（配置了 upstream.device_token_sdk_dir 才会实际拉起子进程）。
+	go up.RunDeviceTokenFeeder(ctx)
 	proxyCtx, stopProxies := context.WithCancel(ctx)
 	proxyDone := make(chan struct{})
 	defer func() { stopProxies(); <-proxyDone }()
@@ -894,11 +908,8 @@ func main() {
 		}
 	}()
 
-	if warn := insecureKeyWarning(cfg.Listen, cfg.APIKey); warn != "" {
-		log.Printf("WARN: %s", warn)
-	}
-	log.Print(listenBanner(cfg.Listen, loadedFrom, cfg.APIKey))
-	panelURL := "http://127.0.0.1" + panelListenPath(cfg.Listen) + "/panel/"
+	log.Print(listenBanner(cfg.Listen, loadedFrom, cfg.APIKey, cfg.Panel.Path))
+	panelURL := "http://127.0.0.1" + panelListenPath(cfg.Listen) + cfg.Panel.Path + "/"
 	go startDesktop(ctx, stop, panelURL, desktopStatsFor(p, rec), cfg.AuthDir)
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		p.Flush() // 监听失败时信号路径不会跑：这里同样兜底落盘再退
@@ -924,27 +935,23 @@ func warmModelRates(ctx context.Context, up *upstream.Client, p *pool.Pool) {
 	if ctx.Err() != nil {
 		return
 	}
-	// CN：有可用 CN 账号才拉（与面板 models 同口径，避免无谓上游调用）。
-	if uids := p.AvailableUIDsForRealm("cn"); len(uids) > 0 {
-		if a := p.AuthByUID(uids[0]); a != nil {
-			if _, err := up.FetchModels(a); err != nil {
-				log.Printf("WARN: [upstream] warm model rates (cn): %v", err)
-			} else {
-				log.Printf("[upstream] warm model rates: cn ok")
-			}
+	// CN：有可用 CN 账号才拉（与面板 models 同口径，避免无谓上游调用；首号失败顺延）。
+	if accts := p.RealmAuths("cn", upstream.CatalogProbeAccounts); len(accts) > 0 {
+		if _, _, err := up.FetchModelsFirstOK(accts); err != nil {
+			log.Printf("WARN: [upstream] warm model rates (cn): %v", err)
+		} else {
+			log.Printf("[upstream] warm model rates: cn ok")
 		}
 	}
 	// global：独立目录端点（workbuddy.ai），倍率按 "global" 域键存储。
 	if up.GlobalEnabled && ctx.Err() == nil {
-		if uids := p.AvailableUIDsForRealm("global"); len(uids) > 0 {
-			if a := p.AuthByUID(uids[0]); a != nil {
-				// FetchGlobalModelInfos 无错误返回（内部负缓存自行节流），
-				// 仅按结果条数判断是否拿到目录。
-				if infos := up.FetchGlobalModelInfos(a); len(infos) == 0 {
-					log.Printf("WARN: [upstream] warm model rates (global): empty model list")
-				} else {
-					log.Printf("[upstream] warm model rates: global ok (%d models)", len(infos))
-				}
+		if accts := p.RealmAuths("global", upstream.CatalogProbeAccounts); len(accts) > 0 {
+			// FetchGlobalModelInfosAny 无错误返回（内部负缓存自行节流），
+			// 仅按结果条数判断是否拿到目录。
+			if infos, _ := up.FetchGlobalModelInfosAny(accts); len(infos) == 0 {
+				log.Printf("WARN: [upstream] warm model rates (global): empty model list")
+			} else {
+				log.Printf("[upstream] warm model rates: global ok (%d models)", len(infos))
 			}
 		}
 	}
@@ -988,9 +995,9 @@ func desktopStatsFor(p *pool.Pool, rec *usage.Recorder) desktopStatsFunc {
 // listenBanner 组装启动横幅。api_key 的来源必须写明（issue #155：改了 config.json 却不
 // 生效，旧日志只写 api_key=true，看不出是 WB2A_API_KEY 覆盖了文件还是改错了文件），
 // 密钥本身只出掩码。path 传「实际加载的那份」，退回默认时传空。
-func listenBanner(listen, path, key string) string {
-	return fmt.Sprintf("workbuddy2api listening on %s (api_key=%s, 来源 %s)，控制台 http://127.0.0.1%s/panel/",
-		listen, maskSecret(key), apiKeySource(path), panelListenPath(listen))
+func listenBanner(listen, path, key, panelPath string) string {
+	return fmt.Sprintf("workbuddy2api listening on %s (api_key=%s, 来源 %s)，控制台 http://127.0.0.1%s%s/",
+		listen, maskSecret(key), apiKeySource(path), panelListenPath(listen), panelPath)
 }
 
 // apiKeySource 报生效的 api_key 来自哪里，顺序同 applyEnv：env 非空即覆盖文件。
@@ -1042,11 +1049,14 @@ func configureThreeDCredentials(up *upstream.Client, cfg *Config) *upstream.Stat
 //
 // 热生效范围（设计取舍）：
 //   - api_key / cooldown.soft_rate / features.sanitize_blacklist_fingerprints → livecfg 快照
-//   - pool.* → pool.SetBreaker/SetMaxInFlight/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring（含快过期窗口）/SetExpiringTodayFirst/SetAccountPriority/SetAccountShare/SetCreditFloor
+//   - pool.* → pool.SetBreaker/SetMaxInFlight/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring（含快过期窗口）/SetExpiringFirst/SetAccountPriority/SetAccountShare/SetCreditFloor
 //   - schedule.* → scheduler.Reconfigure/SetBalanceInterval/SetExpiringSoonWindow
 //
 // 需重启（涉及监听地址、HTTP client 超时、auth_dir 等装配期依赖）：
-//   - listen / auth_dir / state_file / upstream.* / upstash.* / session_sticky.*（TTL 类）
+//   - listen / auth_dir / state_file / upstream.* / upstash.* / session_sticky.enabled /
+//     session_sticky.gc_interval / session_sticky.history_depth / session_sticky.max_messages
+//   - 会话粘性 TTL 与按模型自动调参字段（ttl / smart_ttl / model_ttl / auto_apply_interval /
+//     sample_window / min_samples / change_threshold_percent）已热生效，不再需要重启。
 //
 // 落盘用"先写 tmp 再 rename"原子替换，且优先保留磁盘上的原始 JSON 结构（只改
 // 面板表单覆盖到的键），避免把用户手写的注释性字段/未知键洗掉——这里直接整体
@@ -1133,6 +1143,16 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	if err := json.Unmarshal(raw, &incoming); err != nil {
 		return nil, fmt.Errorf("parse submitted config: %w", err)
 	}
+	// session_sticky.model_ttl 是用户可编辑的映射：面板提交即整体替换（删掉某个模型
+	// 要真正生效）。mergeConfigMaps 对嵌套对象做深合并，会保留被删掉的键，故先清掉
+	// 磁盘上的旧值再合并（null / 空对象都得到空配置）。
+	if incomingSS, ok := incoming["session_sticky"].(map[string]any); ok {
+		if _, has := incomingSS["model_ttl"]; has {
+			if curSS, ok := cur["session_sticky"].(map[string]any); ok {
+				delete(curSS, "model_ttl")
+			}
+		}
+	}
 	merged := mergeConfigMaps(cur, incoming)
 
 	// 2) 校验（与启动同一套 Default+normalize），失败直接返回、不落盘。
@@ -1144,6 +1164,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	// 抢班——面板显示 env 值、运行却按文件值）。移植上游 PR #104。
 	applyEnv(newCfg)
 	if err := newCfg.normalize(); err != nil {
+		return nil, err
+	}
+	// 面板也能把 listen 改成非回环 / 把 api_key 清空：保存时就挡住（issue #458）。
+	if err := insecureKeyError(newCfg.Listen, newCfg.APIKey); err != nil {
 		return nil, err
 	}
 
@@ -1206,6 +1230,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		ModelRoutes: newCfg.Models.Routes,
 		// 统计层模型别名归并开关（聚合时读快照，保存即生效）。
 		MergeAliasesInUsage: newCfg.Models.MergeAliasesInUsage,
+		// 会话粘性按模型自动调参（session_sticky 节）：保存即生效。
+		SessionTuning: sessionTuningOf(newCfg),
 		// 入站 IP 黑名单（issue #244）：面板保存即热生效。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(newCfg.Security.IPBlacklist),
 		// 思考档位策略镜像：与 up.SetEffortPolicy 同批热更新，面板立即回显新生效值。
@@ -1233,6 +1259,11 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 	// 思考档位策略热生效：改默认档 / 切换客户端优先或作用域后，下一次 chat 即按新策略。
 	up.SetEffortPolicy(effortPolicyOf(newCfg))
+	// 设备令牌配置热生效（v3 字符串 / 文件或目录路径 / intl 开关），并清空文件热读缓存。
+	up.SetDeviceTokenConfig(newCfg.Upstream.DeviceToken, newCfg.Upstream.DeviceTokenFile, newCfg.Upstream.DeviceTokenIntl)
+	up.SetDeviceTokenMaxLen(newCfg.Upstream.DeviceTokenMaxLen)
+	up.ConfigureDeviceTokenFeeder(newCfg.Upstream.DeviceTokenSDKDir, newCfg.Upstream.DeviceTokenNode)
+	up.InvalidateDeviceTokenCaches()
 	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential
 	up.ConfigureConnPool(newConnPoolOn, newCfg.Upstream.ConnPoolMaxIdentities, newCfg.Upstream.ConnPoolIdleSeconds)
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
@@ -1254,7 +1285,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetCreditFloorMaxRate(newCfg.Pool.CreditFloorMaxRate) // 保底倍率上限热生效（0 = 严格模式）
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring, newCfg.ExpiringSoonDur)
-	p.SetExpiringTodayFirst(newCfg.Pool.ExpiringTodayFirst)
+	p.SetExpiringFirst(newCfg.Pool.ExpiringTodayFirst, newCfg.Pool.ExpiringFirstDays)
+	p.SetExpiringFirstPolicy(newCfg.Pool.ExpiringFirstMinTotal, newCfg.Pool.ExpiringFirstBypassSticky)
 	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)
 	sch.SetKeepaliveRefreshWindow(newCfg.KeepaliveRefreshWindowDur)
 	p.SetModelQuotaSkipPercent(newCfg.Pool.ModelQuotaSkipPercent) // 窗口百分比阈值热生效（0 = 关闭）
@@ -1299,6 +1331,21 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	return restartRequiredFields(baseline, newCfg), nil
 }
 
+// sessionTuningOf 把 session_sticky 节的解析结果映射成 livecfg 的会话粘性热配置。
+// 供初始快照与面板保存后热替换共用，避免两处字段漂移。
+func sessionTuningOf(c *Config) livecfg.SessionTuning {
+	return livecfg.SessionTuning{
+		SmartTTL:               c.SessionSticky.SmartTTL,
+		GlobalTTL:              c.SessionTTL,
+		ModelTTL:               c.SessionModelTTL,
+		AutoInterval:           c.SessionAutoInterval,
+		EvalInterval:           c.SessionEvalInterval,
+		SampleWindow:           c.SessionSampleWindow,
+		MinSamples:             c.SessionSticky.MinSamples,
+		ChangeThresholdPercent: c.SessionSticky.ChangeThresholdPercent,
+	}
+}
+
 // applyCNChatBase 把 config cn.chat_base / cn.billing_base 装配进上游 client；
 // 空则保留内置默认，老配置（无 cn 段）行为不变。
 func applyCNChatBase(up *upstream.Client, cfg *Config) {
@@ -1340,9 +1387,8 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("upstream.user_agent", current.Upstream.UserAgent, next.Upstream.UserAgent)
 	changed("upstream.client_version", current.Upstream.ClientVersion, next.Upstream.ClientVersion)
 	changed("upstream.cli_version", current.Upstream.CliVersion, next.Upstream.CliVersion)
+	changed("upstream.client_platform", current.Upstream.ClientPlatform, next.Upstream.ClientPlatform)
 	changed("upstream.client_name", current.Upstream.ClientName, next.Upstream.ClientName)
-	changed("upstream.device_token", current.Upstream.DeviceToken, next.Upstream.DeviceToken)
-	changed("upstream.device_token_file", current.Upstream.DeviceTokenFile, next.Upstream.DeviceTokenFile)
 	changed("upstream.passthrough_ip", current.Upstream.PassthroughIP, next.Upstream.PassthroughIP)
 	changed("features.three_d_auto_token", current.Features.ThreeDAutoToken, next.Features.ThreeDAutoToken)
 	// cn.chat_base / cn.billing_base / cn.billing_fallback 同样只在装配期写进上游
@@ -1359,7 +1405,6 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("upstash.url", current.Upstash.URL, next.Upstash.URL)
 	changed("upstash.token", current.Upstash.Token, next.Upstash.Token)
 	changed("session_sticky.enabled", current.SessionSticky.Enabled, next.SessionSticky.Enabled)
-	changed("session_sticky.ttl", current.SessionTTL, next.SessionTTL)
 	changed("session_sticky.gc_interval", current.SessionGCInterval, next.SessionGCInterval)
 	// 这两项只在装配期读取（session.New / NewHandler），热更新不会生效，必须提示重启。
 	changed("session_sticky.history_depth", current.SessionSticky.HistoryDepth, next.SessionSticky.HistoryDepth)
@@ -1381,6 +1426,19 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("logging.request_archive_enabled", current.Logging.RequestArchiveEnabled, next.Logging.RequestArchiveEnabled)
 	changed("logging.request_retention_days", current.Logging.RequestRetentionDays, next.Logging.RequestRetentionDays)
 	changed("logging.request_archive_max_mb", current.Logging.RequestArchiveMaxMB, next.Logging.RequestArchiveMaxMB)
+	// 面板自动刷新间隔只在装配期读进 Panel.Config（无热改入口），UI 却可改；
+	// 不提示重启的话用户改完以为已生效（审计 L2）。
+	changed("panel.poll_interval_sec", current.Panel.PollIntervalSec, next.Panel.PollIntervalSec)
+	// 以下 6 项同样只在装配期注入（NewHandler/探针启动），saveConfig 不更新，漏列会让
+	// 面板报「已保存」而运行值没变。
+	changed("server.max_payload_bytes", current.Server.MaxPayloadBytes, next.Server.MaxPayloadBytes)
+	changed("server.head_keepalive", current.Server.HeadKeepalive, next.Server.HeadKeepalive)
+	changed("server.pseudo_stream", current.Server.PseudoStream, next.Server.PseudoStream)
+	changed("upstream.restriction_hold_seconds", current.Upstream.RestrictionHoldSeconds, next.Upstream.RestrictionHoldSeconds)
+	if !maps.Equal(current.Upstream.ModelHeaderTimeoutSeconds, next.Upstream.ModelHeaderTimeoutSeconds) {
+		out = append(out, "upstream.model_header_timeout_seconds")
+	}
+	changed("schedule.window_probe_enabled", current.Schedule.WindowProbeEnabled, next.Schedule.WindowProbeEnabled)
 	changed("server.read_timeout", current.Server.ReadTimeout, next.Server.ReadTimeout)
 	changed("server.shutdown_timeout", current.Server.ShutdownTimeout, next.Server.ShutdownTimeout)
 	return out
